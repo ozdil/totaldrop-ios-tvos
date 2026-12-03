@@ -221,12 +221,14 @@ public struct SendView: View {
                 }
             }
 
+            let pickTitle = model.l10n("pickTitle")
+            let tapHeight = minTapHeight
             AdaptiveAccessibilityStack(isAccessibilitySize: dynamicTypeSize.isAccessibilitySize) {
                 Button {
                     showingFilePicker = true
                 } label: {
                     Label(model.l10n("sendAddFiles"), systemImage: "folder.badge.plus")
-                        .frame(maxWidth: .infinity, minHeight: minTapHeight)
+                        .frame(maxWidth: .infinity, minHeight: tapHeight)
                 }
                 .buttonStyle(.bordered)
 
@@ -234,8 +236,8 @@ public struct SendView: View {
                     selection: $selectedPhotoItems,
                     matching: .any(of: [.images, .videos])
                 ) {
-                    Label(model.l10n("pickTitle"), systemImage: "photo.on.rectangle.angled")
-                        .frame(maxWidth: .infinity, minHeight: minTapHeight)
+                    Label(pickTitle, systemImage: "photo.on.rectangle.angled")
+                        .frame(maxWidth: .infinity, minHeight: tapHeight)
                 }
                 .buttonStyle(.bordered)
             }
