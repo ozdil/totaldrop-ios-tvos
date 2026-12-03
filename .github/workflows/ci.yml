@@ -176,6 +176,51 @@ jobs:
               CODE_SIGNING_ALLOWED=NO \
               OTHER_LDFLAGS="\$(inherited) -L${ROOT_DIR}/target/${SIM_RUST_TARGET}/release -ltotaldrop_apple_mobile_ffi -framework Security -framework SystemConfiguration -framework CoreFoundation"
           )
+      - name: Run live Swift 6 + Rust FFI tests on iPad Simulator (iPadOS)
+        run: |
+          ROOT_DIR="$PWD"
+          HOST_ARCH="$(uname -m)"
+          if [ "$HOST_ARCH" = "arm64" ]; then
+            SIM_RUST_TARGET="aarch64-apple-ios-sim"
+          else
+            SIM_RUST_TARGET="x86_64-apple-ios"
+          fi
+          IPAD_INFO="$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          candidates = []
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for dev in devices:
+                  name = dev.get("name", "")
+                  if dev.get("isAvailable") and "iPad" in name:
+                      priority = 0 if "iPad Pro" in name else (1 if "iPad Air" in name else 2)
+                      candidates.append((priority, dev["udid"], name))
+              if candidates:
+                  candidates.sort(key=lambda item: item[0])
+                  _, udid, name = candidates[0]
+                  print(f"{udid}\t{name}")
+                  sys.exit(0)
+          sys.exit(1)
+          ')"
+          IPAD_UDID="$(printf '%s' "${IPAD_INFO}" | cut -f1)"
+          IPAD_NAME="$(printf '%s' "${IPAD_INFO}" | cut -f2)"
+          echo "Using available iPad Simulator: ${IPAD_NAME} (${IPAD_UDID}, Rust target: ${SIM_RUST_TARGET})"
+          (
+            cd "${ROOT_DIR}/ui-swiftui-ios"
+            TEST_SCHEME="TotalDropIOS"
+            if xcodebuild -list | grep -qx '[[:space:]]*TotalDropIOS-Package'; then
+              TEST_SCHEME="TotalDropIOS-Package"
+            fi
+            echo "Running Swift 6 + live Rust FFI tests on iPadOS Simulator via scheme: ${TEST_SCHEME}"
+            xcodebuild test \
+              -scheme "${TEST_SCHEME}" \
+              -only-testing:TotalDropIOSTests \
+              -destination "platform=iOS Simulator,id=${IPAD_UDID}" \
+              CODE_SIGNING_ALLOWED=NO \
+              OTHER_LDFLAGS="\$(inherited) -L${ROOT_DIR}/target/${SIM_RUST_TARGET}/release -ltotaldrop_apple_mobile_ffi -framework Security -framework SystemConfiguration -framework CoreFoundation"
+          )
 
   deny:
     name: Dependencies (cargo-deny)
