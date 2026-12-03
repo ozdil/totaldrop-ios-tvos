@@ -209,12 +209,14 @@ public struct ReceiveView: View {
                 .disabled(model.receiveCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
+            let fromImageLabel = model.l10n("receiveFromImage")
+            let tapHeight = minTapHeight
             AdaptiveAccessibilityStack(isAccessibilitySize: dynamicTypeSize.isAccessibilitySize) {
                 Button {
                     showingQRScanner = true
                 } label: {
                     Label(model.l10n("sendQrHint"), systemImage: "qrcode.viewfinder")
-                        .frame(maxWidth: .infinity, minHeight: minTapHeight)
+                        .frame(maxWidth: .infinity, minHeight: tapHeight)
                 }
                 .buttonStyle(.bordered)
 
@@ -222,8 +224,8 @@ public struct ReceiveView: View {
                     selection: $selectedQRPhotoItem,
                     matching: .images
                 ) {
-                    Label(model.l10n("receiveFromImage"), systemImage: "photo.badge.magnifyingglass")
-                        .frame(maxWidth: .infinity, minHeight: minTapHeight)
+                    Label(fromImageLabel, systemImage: "photo.badge.magnifyingglass")
+                        .frame(maxWidth: .infinity, minHeight: tapHeight)
                 }
                 .buttonStyle(.bordered)
             }
