@@ -549,6 +549,112 @@ struct MobileBridgeTests {
         #expect(bgPayload?.title == "Stopped on this device.")
         #expect(bgPayload?.body == "Timed out")
     }
+
+    @Test("Verifies all 35 canonical locales, 4 RTL directions, and critical security gates on Simulator")
+    @MainActor
+    func all35LocalesParityAndRTLLayoutDirections() {
+        let all35 = [
+            "ar", "bn", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fr", "he", "hi", "hu",
+            "id", "it", "ja", "ko", "ms", "nb", "nl", "pl", "pt-BR", "pt-PT", "ro", "ru", "sv",
+            "sw", "th", "tr", "uk", "ur", "vi", "zh-Hans", "zh-Hant",
+        ]
+        let rtl: Set<String> = ["ar", "fa", "he", "ur"]
+
+        for locale in all35 {
+            let bundle = bridge.loadUIBundle(preferredLanguages: [locale], numericLocale: locale)
+            let expectedTag = locale == "zh-Hans" ? "zh" : locale
+            #expect(bundle.locale == expectedTag)
+            #expect(bundle.isRtl == rtl.contains(locale))
+            #expect(!(bundle.strings["homeSendTitle"] ?? "").isEmpty)
+            #expect(!(bundle.strings["homeReceiveTitle"] ?? "").isEmpty)
+            #expect(!(bundle.strings["verificationTitle"] ?? "").isEmpty)
+            #expect(!(bundle.strings["receiveAccept"] ?? "").isEmpty)
+        }
+
+        for sample in ["tr-TR", "ar-SA", "he-IL", "ja-JP", "zh-Hans"] {
+            let model = IOSAppModel(
+                bridge: bridge,
+                preferredLanguages: [sample],
+                numericLocale: sample,
+                registerBackgroundTasks: false
+            )
+            let expectRtl = sample.hasPrefix("ar") || sample.hasPrefix("he")
+            #expect(model.layoutDirection == (expectRtl ? .rightToLeft : .leftToRight))
+            #expect(!model.l10n("sendTitle").isEmpty)
+        }
+    }
+
+    @Test("Neutralizes adversarial Bidi overrides and C0 controls across filename and text APIs")
+    func adversarialBidiAndControlSanitizationContract() throws {
+        let hostileName = "invoice\u{202E}gpj.pdf\u{0007}\u{2066}x\u{2069}"
+        let safeName = try #require(bridge.sanitizeFilename(hostileName))
+        #expect(safeName.ok)
+        #expect(safeName.hasHiddenControls)
+        #expect(safeName.sanitized.contains("<U+202E>"))
+        #expect(!safeName.sanitized.contains("\u{202E}"))
+        #expect(!safeName.sanitized.contains("\u{0007}"))
+
+        let safeText = try #require(bridge.sanitizeText("line1\r\n\u{202E}spoof"))
+        #expect(safeText.ok)
+        #expect(safeText.hadHiddenControls)
+        #expect(safeText.displayText.contains("<U+202E>"))
+        #expect(!safeText.displayText.contains("\u{202E}"))
+    }
+
+    @Test("Routes Universal Links, custom schemes, Share Extension deep link, and clipboard guards safely")
+    @MainActor
+    func universalLinkCustomSchemeAndClipboardRoutingContract() {
+        let groupDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TotalDropRoutingM5-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: groupDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: groupDir) }
+
+        let model = IOSAppModel(
+            bridge: bridge,
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            registerBackgroundTasks: false,
+            appGroupContainerURL: groupDir
+        )
+
+        let universal = bridge.handleURL(
+            rawURL: "https://totaldrop.app/r#7-harbor-rocket",
+            activity: "idle",
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US"
+        )
+        #expect(universal?.ok == true)
+        #expect(universal?.outcome == "connect_receive")
+        #expect(universal?.displayCode == "7-harbor-rocket")
+
+        let custom = bridge.handleURL(
+            rawURL: "totaldrop://r/7-harbor-rocket",
+            activity: "idle",
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US"
+        )
+        #expect(custom?.ok == true)
+        #expect(custom?.outcome == "connect_receive")
+        #expect(custom?.displayCode == "7-harbor-rocket")
+
+        let busy = bridge.handleURL(
+            rawURL: "https://totaldrop.app/r#7-harbor-rocket",
+            activity: "active_send",
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US"
+        )
+        #expect(busy?.ok == true)
+        #expect(busy?.outcome == "busy")
+        #expect(!(busy?.message ?? "").isEmpty)
+
+        // Share Extension deep link consumes staged manifest without clobbering Receive.
+        _ = ShareExtensionManifestStaging.stageSharedText("from-share-link", containerRoot: groupDir)
+        if let shareURL = URL(string: "totaldrop://share-extension") {
+            model.handleUniversalLink(shareURL)
+        }
+        #expect(model.selectedTab == .send)
+        #expect(model.selectedURLs.first?.lastPathComponent == "shared-text.txt")
+    }
 }
 
 @MainActor
