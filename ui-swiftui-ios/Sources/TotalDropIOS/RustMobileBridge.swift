@@ -612,6 +612,14 @@ public protocol MobileBridgeProtocol: Sendable {
     func voiceoverCode(_ displayCode: String) -> RustMobileVoiceOverCode?
     func parseShareManifest(manifestJSON: String, appGroupRoot: String) -> RustMobileShareManifest?
     func parseCheckpoint(checkpointJSON: String) -> RustMobileCheckpoint?
+    func buildCheckpointJSON(
+        direction: String,
+        doneBytes: UInt64,
+        totalBytes: UInt64,
+        expiredBySystem: Bool,
+        preferredLanguages: [String],
+        numericLocale: String?
+    ) -> String?
     func sanitizeFilename(_ rawName: String) -> RustMobileSanitizedFilename?
     func sanitizeText(_ rawText: String) -> RustMobileSanitizedText?
     func formatProgress(
@@ -734,6 +742,33 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
             takeRustString(totaldrop_mobile_parse_checkpoint_json(jsonPtr))
         }
         return decodeJSON(raw)
+    }
+
+    public func buildCheckpointJSON(
+        direction: String,
+        doneBytes: UInt64,
+        totalBytes: UInt64,
+        expiredBySystem: Bool,
+        preferredLanguages: [String],
+        numericLocale: String?
+    ) -> String? {
+        let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
+        return direction.withCString { dirPtr in
+            langsJSON.withCString { langsPtr in
+                withOptionalCString(numericLocale) { numPtr in
+                    takeRustString(
+                        totaldrop_mobile_build_checkpoint_json(
+                            dirPtr,
+                            doneBytes,
+                            totalBytes,
+                            expiredBySystem,
+                            langsPtr,
+                            numPtr
+                        )
+                    )
+                }
+            }
+        }
     }
 
     public func sanitizeFilename(_ rawName: String) -> RustMobileSanitizedFilename? {
