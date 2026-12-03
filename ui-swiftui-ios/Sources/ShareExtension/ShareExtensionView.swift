@@ -226,14 +226,14 @@ public enum ShareExtensionManifestStaging {
             if entries.count >= maxStagedEntries {
                 skippedRecords.append([
                     "originalName": rawName,
-                    "reason": "entry_limit_reached",
+                    "reason": "entryLimitReached",
                 ])
                 continue
             }
             guard isSafeSingleFilename(safeName) else {
                 skippedRecords.append([
                     "originalName": rawName,
-                    "reason": "unsafe_name",
+                    "reason": "unsafeName",
                 ])
                 continue
             }
@@ -241,7 +241,7 @@ public enum ShareExtensionManifestStaging {
             guard !seenCollisionKeys.contains(collisionKey) else {
                 skippedRecords.append([
                     "originalName": rawName,
-                    "reason": "duplicate_name_collision",
+                    "reason": "duplicateNameCollision",
                 ])
                 continue
             }
@@ -270,7 +270,7 @@ public enum ShareExtensionManifestStaging {
             } catch {
                 skippedRecords.append([
                     "originalName": rawName,
-                    "reason": "security_scope_denied",
+                    "reason": "securityScopeDenied",
                 ])
             }
         }
