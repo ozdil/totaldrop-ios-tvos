@@ -668,7 +668,8 @@ struct MobileBridgeTests {
         )
         #expect(busy?.ok == true)
         #expect(busy?.outcome == "busy")
-        #expect(!(busy?.message ?? "").isEmpty)
+        let busyMessage = busy?.message ?? ""
+        #expect(!busyMessage.isEmpty)
 
         // Share Extension deep link consumes staged manifest without clobbering Receive.
         _ = ShareExtensionManifestStaging.stageSharedText("from-share-link", containerRoot: groupDir)
