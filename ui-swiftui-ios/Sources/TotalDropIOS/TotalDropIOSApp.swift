@@ -291,12 +291,12 @@ public final class IOSAppModel {
         preferredLanguages: [String] = Locale.preferredLanguages,
         numericLocale: String? = Locale.current.identifier,
         registerBackgroundTasks: Bool = false,
-        coordinator: ActiveTransferCoordinator = .shared,
+        coordinator: ActiveTransferCoordinator? = nil,
         windowID: UUID = UUID()
     ) {
         self.windowID = windowID
         self.bridge = bridge
-        self.coordinator = coordinator
+        self.coordinator = coordinator ?? .shared
         let langs = preferredLanguages.isEmpty ? ["en"] : preferredLanguages
         self.preferredLanguages = langs
         self.numericLocale = numericLocale
@@ -1162,7 +1162,11 @@ public struct TotalDropIOSApp: App {
 
 /// Independent scene host for each iPadOS Multi-Window / Stage Manager window.
 struct IOSWindowSceneView: View {
-    @State private var model = IOSAppModel(registerBackgroundTasks: true)
+    @State private var model: IOSAppModel
+
+    init() {
+        _model = State(initialValue: IOSAppModel(registerBackgroundTasks: true))
+    }
 
     var body: some View {
         IOSRootTabView(model: model)
