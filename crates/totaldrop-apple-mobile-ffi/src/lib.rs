@@ -18,10 +18,10 @@ use std::ptr;
 use serde::Serialize;
 use serde_json::{Value, json};
 use totaldrop_apple_mobile_bridge::{
-    AppleMobileL10n, BackgroundDirection, MobileActivityState, MobileTransferConfig,
-    ShareExtensionSkipReason, UNIVERSAL_LINK_PREFIX, UniversalLinkRoute, format_voiceover_code,
-    inspect_send_text, parse_background_checkpoint_json, parse_ios_share_manifest_json,
-    parse_universal_link, suggest_code_words,
+    AppleMobileL10n, BackgroundDirection, BackgroundTransferCheckpoint, MobileActivityState,
+    MobileTransferConfig, ShareExtensionSkipReason, UNIVERSAL_LINK_PREFIX, UniversalLinkRoute,
+    format_voiceover_code, inspect_send_text, parse_background_checkpoint_json,
+    parse_ios_share_manifest_json, parse_universal_link, suggest_code_words,
 };
 use totaldrop_l10n::{Arg, Domain, Strings};
 use totaldrop_proto::TransferCode;
@@ -749,6 +749,67 @@ pub unsafe extern "C" fn totaldrop_mobile_parse_checkpoint_json(
             }
             Err(err) => error_json("invalid_checkpoint", Some("errorOther"), err.to_string()),
         }
+    })
+}
+
+/// Captures and serializes a localized `BGContinuedProcessingTask` checkpoint
+/// JSON payload via [`BackgroundTransferCheckpoint::capture`].
+///
+/// # Safety
+///
+/// Each non-null pointer must point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totaldrop_mobile_build_checkpoint_json(
+    direction: *const c_char,
+    done_bytes: u64,
+    total_bytes: u64,
+    expired_by_system: bool,
+    preferred_langs_json: *const c_char,
+    numeric_locale: *const c_char,
+) -> *mut c_char {
+    guard_ffi_json(|| {
+        // SAFETY: Forwarded from this function's safety contract.
+        let dir_opt = match unsafe { read_optional_c_str(direction) } {
+            Ok(v) => v,
+            Err(msg) => return error_json("invalid_utf8", Some("errorOther"), msg),
+        };
+        let bg_dir = match dir_opt.map(str::trim) {
+            Some("sending") => BackgroundDirection::Sending,
+            Some("receiving") => BackgroundDirection::Receiving,
+            Some(_) => {
+                return error_json(
+                    "invalid_direction",
+                    Some("errorOther"),
+                    "direction must be \"sending\" or \"receiving\"",
+                );
+            }
+            None => {
+                return error_json(
+                    "null_pointer",
+                    Some("errorOther"),
+                    "direction must not be null",
+                );
+            }
+        };
+        // SAFETY: Forwarded from this function's safety contract.
+        let langs = match unsafe { read_optional_c_str(preferred_langs_json) } {
+            Ok(v) => v,
+            Err(msg) => return error_json("invalid_utf8", Some("errorOther"), msg),
+        };
+        // SAFETY: Forwarded from this function's safety contract.
+        let numeric = match unsafe { read_optional_c_str(numeric_locale) } {
+            Ok(v) => v,
+            Err(msg) => return error_json("invalid_utf8", Some("errorOther"), msg),
+        };
+        let (l10n, _) = build_l10n(langs, numeric);
+        let cp = BackgroundTransferCheckpoint::capture(
+            bg_dir,
+            done_bytes,
+            total_bytes,
+            expired_by_system,
+            &l10n,
+        );
+        into_c_string_ptr(cp.to_json())
     })
 }
 
@@ -1859,5 +1920,42 @@ mod tests {
         });
         assert_eq!(null_txt["ok"], false);
         assert_eq!(null_txt["error"]["kind"], "null_pointer");
+
+        // Build checkpoint -> parse checkpoint round-trip
+        let built_raw = take_json(unsafe {
+            totaldrop_mobile_build_checkpoint_json(
+                cstr("sending").as_ptr(),
+                2 * 1024 * 1024,
+                4 * 1024 * 1024,
+                true,
+                cstr(r#"["tr-TR"]"#).as_ptr(),
+                cstr("tr_TR").as_ptr(),
+            )
+        });
+        assert_eq!(built_raw["taskIdentifier"], "app.totaldrop.ios.transfer");
+        assert_eq!(built_raw["direction"], "sending");
+        assert_eq!(built_raw["percent"], 50);
+        assert_eq!(built_raw["expiredBySystem"], true);
+
+        let built_str = serde_json::to_string(&built_raw).unwrap();
+        let parsed_cp =
+            take_json(unsafe { totaldrop_mobile_parse_checkpoint_json(cstr(&built_str).as_ptr()) });
+        assert_eq!(parsed_cp["ok"], true);
+        assert_eq!(parsed_cp["direction"], "sending");
+        assert_eq!(parsed_cp["percent"], 50);
+        assert_eq!(parsed_cp["expired_by_system"], true);
+
+        let bad_dir = take_json(unsafe {
+            totaldrop_mobile_build_checkpoint_json(
+                cstr("invalid").as_ptr(),
+                0,
+                100,
+                false,
+                ptr::null(),
+                ptr::null(),
+            )
+        });
+        assert_eq!(bad_dir["ok"], false);
+        assert_eq!(bad_dir["error"]["kind"], "invalid_direction");
     }
 }

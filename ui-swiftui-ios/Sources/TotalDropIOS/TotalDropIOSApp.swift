@@ -92,71 +92,6 @@ public enum IOSTransferPhase: Equatable, Sendable {
     }
 }
 
-#if os(iOS)
-private final class UncheckedBGTaskBox: @unchecked Sendable {
-    let task: BGTask
-
-    init(_ task: BGTask) {
-        self.task = task
-    }
-}
-#endif
-
-/// Coordinates `BGContinuedProcessingTask` (iOS 26+) and `BGProcessingTask` fallback
-/// so active transfers started by the user continue across app switches and screen lock.
-@MainActor
-public final class BackgroundTransferLifecycle {
-    public static let taskIdentifier = "app.totaldrop.ios.transfer"
-    private static var registeredIdentifiers: Set<String> = []
-
-    private var activeStopCallback: (@MainActor () -> Void)?
-
-    public init() {}
-
-    private func invokeSystemExpiration() {
-        activeStopCallback?()
-    }
-
-    public func register(onSystemExpiration: @escaping @MainActor () -> Void) {
-        self.activeStopCallback = onSystemExpiration
-        #if os(iOS)
-        guard !Self.registeredIdentifiers.contains(Self.taskIdentifier) else {
-            return
-        }
-        Self.registeredIdentifiers.insert(Self.taskIdentifier)
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: Self.taskIdentifier,
-            using: nil
-        ) { [weak self] task in
-            let box = UncheckedBGTaskBox(task)
-            let owner = self
-            box.task.expirationHandler = {
-                box.task.setTaskCompleted(success: false)
-                Task { @MainActor in
-                    owner?.invokeSystemExpiration()
-                }
-            }
-        }
-        #endif
-    }
-
-    public func submitContinuedTransferRequest(isSending: Bool) {
-        #if os(iOS)
-        let request = BGProcessingTaskRequest(identifier: Self.taskIdentifier)
-        request.requiresNetworkConnectivity = true
-        request.requiresExternalPower = false
-        try? BGTaskScheduler.shared.submit(request)
-        #endif
-        _ = isSending
-    }
-
-    public func cancelPendingRequests() {
-        #if os(iOS)
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
-        #endif
-    }
-}
-
 /// Main `@Observable` state model for TotalDrop on iPhone backed by live Rust FFI.
 @Observable
 @MainActor
@@ -171,6 +106,8 @@ public final class IOSAppModel {
     public var receiveCodeInput: String = ""
     public var phase: IOSTransferPhase = .idle
     public var bannerMessage: String?
+    public var isAppInForeground: Bool = true
+    public var lastInterruptedCheckpoint: RustMobileCheckpoint?
 
     public var rendezvousServer: String = PersistedIOSSettings.defaultRendezvousServer
     public var relayServer: String = PersistedIOSSettings.defaultRelayServer
@@ -185,11 +122,15 @@ public final class IOSAppModel {
 
     private let bridge: any MobileBridgeProtocol
     private let settingsStore: IOSSettingsStore
+    private let notificationService: any TransferNotificationDelivering
+    private let appGroupContainerOverride: URL?
     private let bgLifecycle = BackgroundTransferLifecycle()
     private var activeSecurityScopedURLs: Set<URL> = []
     private var stagedTemporaryURLs: Set<URL> = []
     private var activeSessionHandle: UInt64 = 0
     private var activeSessionIsSending: Bool = false
+    private var activeDoneBytes: UInt64 = 0
+    private var activeTotalBytes: UInt64 = 0
     private var activeVerificationWords: [String] = []
     private var activeOfferIsText: Bool = false
     private var pollTask: Task<Void, Never>?
@@ -199,13 +140,17 @@ public final class IOSAppModel {
         preferredLanguages: [String] = Locale.preferredLanguages,
         numericLocale: String? = Locale.current.identifier,
         registerBackgroundTasks: Bool = false,
-        settingsSuiteName: String? = nil
+        settingsSuiteName: String? = nil,
+        appGroupContainerURL: URL? = nil,
+        notificationService: (any TransferNotificationDelivering)? = nil
     ) {
         self.bridge = bridge
         let langs = preferredLanguages.isEmpty ? ["en"] : preferredLanguages
         self.preferredLanguages = langs
         self.numericLocale = numericLocale
         self.settingsStore = IOSSettingsStore(suiteName: settingsSuiteName)
+        self.appGroupContainerOverride = appGroupContainerURL
+        self.notificationService = notificationService ?? LiveUserNotificationService()
 
         let bundle = bridge.loadUIBundle(preferredLanguages: langs, numericLocale: numericLocale)
         self.uiBundle = bundle
@@ -223,6 +168,14 @@ public final class IOSAppModel {
                 self?.stopTransfer(expiredBySystem: true)
             }
         }
+    }
+
+    /// Resolves the shared App Group container directory (or the injected test directory).
+    public var resolvedAppGroupContainer: URL? {
+        if let appGroupContainerOverride {
+            return appGroupContainerOverride
+        }
+        return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID)
     }
 
     /// Resolves a parameterless 35-language key from the negotiated `totaldrop-l10n` bundle.
@@ -489,16 +442,21 @@ public final class IOSAppModel {
         return raw
     }
 
-    /// Reads and validates a pending Share Extension `manifest.json` from the shared App Group.
-    public func ingestShareExtensionManifest() {
-        guard !phase.isBusy else {
-            bannerMessage = l10n("shareBusy")
-            return
-        }
-        guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) else {
-            return
+    /// Reads, Rust-validates, and consumes a pending Share Extension `manifest.json`
+    /// from the shared App Group (`group.app.totaldrop.ios/SharedInbox`).
+    @discardableResult
+    public func ingestShareExtensionManifest() -> Bool {
+        guard let container = resolvedAppGroupContainer else {
+            return false
         }
         let manifestURL = container.appendingPathComponent("SharedInbox/manifest.json")
+        guard FileManager.default.fileExists(atPath: manifestURL.path) else {
+            return false
+        }
+        guard !phase.isBusy else {
+            bannerMessage = l10n("shareBusy")
+            return false
+        }
         guard let rawJSON = try? String(contentsOf: manifestURL, encoding: .utf8),
               let parsed = bridge.parseShareManifest(
                   manifestJSON: rawJSON,
@@ -506,20 +464,57 @@ public final class IOSAppModel {
               ),
               parsed.ok
         else {
-            return
+            try? FileManager.default.removeItem(at: manifestURL)
+            return false
         }
+        try? FileManager.default.removeItem(at: manifestURL)
         let entries = parsed.entries ?? []
+        guard !entries.isEmpty else {
+            if let skipped = parsed.skipped, !skipped.isEmpty {
+                bannerMessage = formatMessage(
+                    "shareSkipped",
+                    args: ["count": .count(UInt64(skipped.count))]
+                )
+            }
+            return false
+        }
         clearSelectedURLs()
-        addSelectedURLs(entries.map { URL(fileURLWithPath: $0.stagedPath) })
+        addSelectedURLs(entries.map { URL(fileURLWithPath: $0.stagedPath) }, isStagedTemporary: true)
         if let notice = parsed.notice, !notice.isEmpty {
             bannerMessage = notice
+        } else if let skipped = parsed.skipped, !skipped.isEmpty {
+            bannerMessage = formatMessage(
+                "shareSkipped",
+                args: ["count": .count(UInt64(skipped.count))]
+            )
         }
         sendMode = .files
         selectedTab = .send
+        return true
+    }
+
+    /// Loads and consumes any Rust-verified background expiration checkpoint saved
+    /// while the app was suspended (`group.app.totaldrop.ios/SharedInbox/checkpoint.json`).
+    @discardableResult
+    public func restoreInterruptedCheckpointIfPresent() -> RustMobileCheckpoint? {
+        guard let container = resolvedAppGroupContainer,
+              let checkpoint = bgLifecycle.consumePersistedCheckpoint(
+                  bridge: bridge,
+                  containerRoot: container
+              )
+        else {
+            return nil
+        }
+        lastInterruptedCheckpoint = checkpoint
+        if checkpoint.expiredBySystem && !phase.isBusy {
+            bannerMessage = l10n("errorStopped")
+        }
+        return checkpoint
     }
 
     public func startSend() {
         guard !phase.isBusy, !selectedURLs.isEmpty else { return }
+        notificationService.requestAuthorizationIfNeeded()
         let paths = selectedURLs.map(\.path)
         let handle = bridge.startSendFiles(
             paths: paths,
@@ -549,6 +544,7 @@ public final class IOSAppModel {
             )
             return
         }
+        notificationService.requestAuthorizationIfNeeded()
         let handle = bridge.startSendText(
             text: text,
             config: currentTransferConfig,
@@ -570,6 +566,7 @@ public final class IOSAppModel {
     public func connectToSender() {
         let code = receiveCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty, !phase.isBusy else { return }
+        notificationService.requestAuthorizationIfNeeded()
         let handle = bridge.startReceive(
             codeOrLink: code,
             config: currentTransferConfig,
@@ -601,6 +598,7 @@ public final class IOSAppModel {
         }
         let status = bridge.acceptOffer(handle: activeSessionHandle, destDir: destPath)
         if status != 0 {
+            bgLifecycle.cancelPendingRequests()
             phase = .failed(
                 headline: l10n("errorOther"),
                 cause: nil,
@@ -624,15 +622,33 @@ public final class IOSAppModel {
     }
 
     public func stopTransfer(expiredBySystem: Bool = false) {
+        let wasSending = activeSessionIsSending
+        let doneBytes = activeDoneBytes
+        let totalBytes = activeTotalBytes
         if activeSessionHandle != 0 {
             _ = bridge.stopSession(handle: activeSessionHandle)
+        }
+        if expiredBySystem, let container = resolvedAppGroupContainer {
+            _ = bgLifecycle.persistCheckpoint(
+                isSending: wasSending,
+                doneBytes: doneBytes,
+                totalBytes: totalBytes,
+                expiredBySystem: true,
+                preferredLanguages: preferredLanguages,
+                numericLocale: numericLocale,
+                bridge: bridge,
+                containerRoot: container
+            )
         }
         bgLifecycle.cancelPendingRequests()
         teardownActiveSession()
         if expiredBySystem {
+            let headline = l10n("errorStopped")
+            let cause = l10n("causeTimedOut")
+            deliverBackgroundNotification(.interrupted(headline: headline, cause: cause))
             phase = .failed(
-                headline: l10n("errorStopped"),
-                cause: l10n("causeTimedOut"),
+                headline: headline,
+                cause: cause,
                 technicalDetail: "BGContinuedProcessingTask expirationHandler invoked"
             )
         } else {
@@ -640,10 +656,21 @@ public final class IOSAppModel {
         }
     }
 
+    private func deliverBackgroundNotification(_ event: TransferNotificationEvent) {
+        if let payload = TransferNotificationPlanner.plan(
+            event: event,
+            isAppInForeground: isAppInForeground
+        ) {
+            notificationService.deliver(payload)
+        }
+    }
+
     private func beginSession(handle: UInt64, isSending: Bool) {
         teardownActiveSession()
         activeSessionHandle = handle
         activeSessionIsSending = isSending
+        activeDoneBytes = 0
+        activeTotalBytes = 0
         activeVerificationWords = []
         activeOfferIsText = false
         pollTask = Task { @MainActor [weak self] in
@@ -670,11 +697,12 @@ public final class IOSAppModel {
             let voiceoverSpokenCode,
             let shareMessage,
             _,
-            _,
+            let totalBytes,
             _,
             _,
             let isText
         ):
+            activeTotalBytes = totalBytes
             phase = .waitingForPeer(
                 code: displayCode,
                 universalLink: universalLink,
@@ -709,6 +737,7 @@ public final class IOSAppModel {
             let words,
             _
         ):
+            activeTotalBytes = totalBytes
             activeVerificationWords = words
             activeOfferIsText = isText
             phase = .incomingOffer(
@@ -723,7 +752,9 @@ public final class IOSAppModel {
                 moreNamesLine: moreNamesLine,
                 hasHiddenControls: hasHiddenControls
             )
-        case .progress(_, _, let percentValue, let percentText, _, _, let fractionText):
+        case .progress(let doneBytes, let totalBytes, let percentValue, let percentText, _, _, let fractionText):
+            activeDoneBytes = doneBytes
+            activeTotalBytes = totalBytes
             phase = .transferring(
                 isSending: activeSessionIsSending,
                 percent: percentValue,
@@ -757,6 +788,14 @@ public final class IOSAppModel {
                 resolvedHeadline = isText ? l10n("receiveTextDone") : l10n("receiveDone")
             }
             let resolvedSummary = summaryLine.isEmpty ? formattedBytes : summaryLine
+            deliverBackgroundNotification(
+                .completed(
+                    isSending: activeSessionIsSending,
+                    isText: isText,
+                    headline: resolvedHeadline,
+                    safeSummary: isText ? resolvedHeadline : resolvedSummary
+                )
+            )
             phase = .finished(
                 isSending: activeSessionIsSending,
                 isText: isText,
@@ -771,16 +810,20 @@ public final class IOSAppModel {
             teardownActiveSession()
         case .declined(_, let headline):
             bgLifecycle.cancelPendingRequests()
+            let cleanHeadline = headline.isEmpty ? l10n("errorDeclined") : headline
+            deliverBackgroundNotification(.interrupted(headline: cleanHeadline, cause: nil))
             phase = .failed(
-                headline: headline.isEmpty ? l10n("errorDeclined") : headline,
+                headline: cleanHeadline,
                 cause: nil,
                 technicalDetail: "Offer declined by peer"
             )
             teardownActiveSession()
         case .failed(let headline, let cause, let technicalDetail):
             bgLifecycle.cancelPendingRequests()
+            let cleanHeadline = headline.isEmpty ? l10n("errorOther") : headline
+            deliverBackgroundNotification(.interrupted(headline: cleanHeadline, cause: cause))
             phase = .failed(
-                headline: headline.isEmpty ? l10n("errorOther") : headline,
+                headline: cleanHeadline,
                 cause: cause,
                 technicalDetail: technicalDetail
             )
@@ -804,6 +847,7 @@ public final class IOSAppModel {
 #endif
 public struct TotalDropIOSApp: App {
     @State private var model = IOSAppModel(registerBackgroundTasks: true)
+    @Environment(\.scenePhase) private var scenePhase
 
     public init() {}
 
@@ -817,6 +861,13 @@ public struct TotalDropIOSApp: App {
                 .onContinueUserActivity(NSUserActivityTypeBrowsingWeb) { activity in
                     if let url = activity.webpageURL {
                         model.handleUniversalLink(url)
+                    }
+                }
+                .onChange(of: scenePhase, initial: true) { _, newPhase in
+                    model.isAppInForeground = (newPhase == .active)
+                    if newPhase == .active {
+                        _ = model.ingestShareExtensionManifest()
+                        _ = model.restoreInterruptedCheckpointIfPresent()
                     }
                 }
         }

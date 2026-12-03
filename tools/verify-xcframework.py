@@ -46,6 +46,7 @@ REQUIRED_EXPORTED_SYMBOLS: tuple[str, ...] = (
     "totaldrop_mobile_voiceover_code_json",
     "totaldrop_mobile_parse_share_manifest_json",
     "totaldrop_mobile_parse_checkpoint_json",
+    "totaldrop_mobile_build_checkpoint_json",
     "totaldrop_mobile_sanitize_filename_json",
     "totaldrop_mobile_sanitize_text_json",
     "totaldrop_mobile_format_progress_json",

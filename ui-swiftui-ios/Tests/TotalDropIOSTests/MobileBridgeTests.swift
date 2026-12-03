@@ -3,6 +3,7 @@
 
 import CoreGraphics
 import Foundation
+import ShareExtension
 import Testing
 @testable import TotalDropIOS
 
@@ -425,5 +426,141 @@ struct MobileBridgeTests {
         )
         #expect(ja.layoutDirection == .leftToRight)
         #expect(!ja.l10n("sendTitle").isEmpty)
+    }
+
+    @Test("Round-trips ShareExtension staged files and shared text through Rust FFI into IOSAppModel")
+    @MainActor
+    func shareExtensionEndToEndHandoff() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TotalDropShareE2E-\(UUID().uuidString)", isDirectory: true)
+        let sourceDir = root.appendingPathComponent("src", isDirectory: true)
+        let groupDir = root.appendingPathComponent("AppGroup", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: groupDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fileA = sourceDir.appendingPathComponent("Photo.JPG")
+        let fileDup = sourceDir.appendingPathComponent("sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: fileDup, withIntermediateDirectories: true)
+        let fileB = fileDup.appendingPathComponent("photo.jpg")
+        try Data("image-bytes".utf8).write(to: fileA)
+        try Data("duplicate-case".utf8).write(to: fileB)
+
+        let staged = ShareExtensionManifestStaging.stageFiles([fileA, fileB], containerRoot: groupDir)
+        #expect(staged.names == ["Photo.JPG"])
+        #expect(staged.skipped == 1)
+        #expect(staged.manifestURL != nil)
+
+        let model = IOSAppModel(
+            bridge: bridge,
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            registerBackgroundTasks: false,
+            appGroupContainerURL: groupDir
+        )
+        #expect(model.ingestShareExtensionManifest())
+        #expect(model.selectedURLs.count == 1)
+        #expect(model.selectedURLs.first?.lastPathComponent == "Photo.JPG")
+        #expect(model.selectedTab == .send)
+        #expect(model.bannerMessage != nil)
+        // Consumed manifest should not be re-ingested on subsequent activation.
+        #expect(!model.ingestShareExtensionManifest())
+
+        // Shared text staging round-trip
+        let textStaged = ShareExtensionManifestStaging.stageSharedText(
+            "Shared note from iOS",
+            containerRoot: groupDir
+        )
+        #expect(textStaged.names == ["shared-text.txt"])
+        #expect(model.ingestShareExtensionManifest())
+        #expect(model.selectedURLs.first?.lastPathComponent == "shared-text.txt")
+    }
+
+    @Test("Guards active transfers against ShareExtension clobbering while preserving manifest")
+    @MainActor
+    func shareExtensionBusyGuard() throws {
+        let groupDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TotalDropShareBusy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: groupDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: groupDir) }
+
+        let staged = ShareExtensionManifestStaging.stageSharedText("pending", containerRoot: groupDir)
+        let manifestURL = try #require(staged.manifestURL)
+
+        let model = IOSAppModel(
+            bridge: bridge,
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            registerBackgroundTasks: false,
+            appGroupContainerURL: groupDir
+        )
+        model.phase = .connecting(code: "7-harbor-rocket")
+        #expect(!model.ingestShareExtensionManifest())
+        #expect(model.bannerMessage == model.l10n("shareBusy"))
+        #expect(FileManager.default.fileExists(atPath: manifestURL.path))
+    }
+
+    @Test("Persists and restores Rust-verified background expiration checkpoints and notifies in background only")
+    @MainActor
+    func backgroundCheckpointExpirationAndNotification() throws {
+        let groupDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TotalDropCheckpoint-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: groupDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: groupDir) }
+
+        let recorder = RecordingNotificationService()
+        let model = IOSAppModel(
+            bridge: bridge,
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            registerBackgroundTasks: false,
+            appGroupContainerURL: groupDir,
+            notificationService: recorder
+        )
+        model.isAppInForeground = false
+        model.stopTransfer(expiredBySystem: true)
+
+        #expect(recorder.delivered.count == 1)
+        let restored = try #require(model.restoreInterruptedCheckpointIfPresent())
+        #expect(restored.ok)
+        #expect(restored.expiredBySystem)
+        #expect(restored.taskIdentifier == BackgroundTransferLifecycle.taskIdentifier)
+        #expect(model.restoreInterruptedCheckpointIfPresent() == nil)
+    }
+
+    @Test("TransferNotificationPlanner suppresses foreground spam and leaks zero secrets")
+    func notificationPlannerPrivacyAndForegroundSuppression() {
+        let suppressed = TransferNotificationPlanner.plan(
+            event: .completed(
+                isSending: false,
+                isText: true,
+                headline: "Text received and verified",
+                safeSummary: "Text received and verified"
+            ),
+            isAppInForeground: true
+        )
+        #expect(suppressed == nil)
+
+        let bgPayload = TransferNotificationPlanner.plan(
+            event: .interrupted(headline: "Stopped on this device.", cause: "Timed out"),
+            isAppInForeground: false
+        )
+        #expect(bgPayload != nil)
+        #expect(bgPayload?.title == "Stopped on this device.")
+        #expect(bgPayload?.body == "Timed out")
+    }
+}
+
+@MainActor
+private final class RecordingNotificationService: TransferNotificationDelivering {
+    var requestedAuthorization = false
+    var delivered: [TransferNotificationPayload] = []
+
+    func requestAuthorizationIfNeeded() {
+        requestedAuthorization = true
+    }
+
+    func deliver(_ payload: TransferNotificationPayload) {
+        delivered.append(payload)
     }
 }
