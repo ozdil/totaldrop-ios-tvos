@@ -523,7 +523,7 @@ struct MobileBridgeTests {
         #expect(recorder.delivered.count == 1)
         let restored = try #require(model.restoreInterruptedCheckpointIfPresent())
         #expect(restored.ok)
-        #expect(restored.expiredBySystem)
+        #expect(restored.expiredBySystem == true)
         #expect(restored.taskIdentifier == BackgroundTransferLifecycle.taskIdentifier)
         #expect(model.restoreInterruptedCheckpointIfPresent() == nil)
     }
