@@ -508,7 +508,7 @@ public final class IOSAppModel {
             return nil
         }
         lastInterruptedCheckpoint = checkpoint
-        if checkpoint.expiredBySystem && !phase.isBusy {
+        if (checkpoint.expiredBySystem ?? false) && !phase.isBusy {
             bannerMessage = l10n("errorStopped")
         }
         return checkpoint
