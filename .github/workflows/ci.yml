@@ -71,6 +71,8 @@ jobs:
         run: python3 tools/check-ios-m2-ui.py
       - name: Audit iOS M3 system integration, Share Extension & PrivacyInfo.xcprivacy
         run: python3 tools/check-ios-m3-system.py
+      - name: Audit iOS M5 security boundaries, anti-production probing & E2E coverage
+        run: python3 tools/check-ios-m5-hardening.py
       - name: Verify 35-locale Localizable.xcstrings parity (iOS & tvOS)
         run: >-
           python3 -c 'import json;
