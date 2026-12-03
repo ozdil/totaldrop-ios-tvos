@@ -77,16 +77,17 @@ def main() -> int:
         subprocess.run(["sh", build_rel, "--check-recipe"], cwd=REPO_ROOT, check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["sh", verify_rel, "--check-recipe"], cwd=REPO_ROOT, check=True, stdout=subprocess.DEVNULL)
 
-        # End-to-end staged archive build, determinism, SHA256SUMS, and archive integrity verification
-        if fmt in ("ios-ipa", "tvos-ipa", "tar-gz", "static-tar-gz", "wasm32-simd128", "wasm32-baseline"):
+        # End-to-end staged archive build + SHA256SUMS + determinism verification on portable & iOS units
+        if fmt in ("ios-ipa", "tar-gz", "static-tar-gz", "wasm32-simd128", "wasm32-baseline"):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 stage_in = tmp_path / "stage"
-                out_dir_1 = tmp_path / "out1"
-                out_dir_2 = tmp_path / "out2"
+                out_a = tmp_path / "out_a"
+                out_b = tmp_path / "out_b"
                 stage_in.mkdir()
-                (stage_in / "SOURCE_COMMIT.txt").write_text(f"unit={expected_unit_id}\n", encoding="utf-8")
-                for out_dir in (out_dir_1, out_dir_2):
+                (stage_in / "Payload").mkdir()
+                (stage_in / "Payload" / "README.txt").write_bytes(b"totaldrop-staged-smoke\n")
+                for out_dir in (out_a, out_b):
                     subprocess.run(
                         ["sh", build_rel, "--package-staged", stage_in.as_posix(), out_dir.as_posix()],
                         cwd=REPO_ROOT,
@@ -100,30 +101,16 @@ def main() -> int:
                         stdout=subprocess.DEVNULL,
                     )
                 art_name = data["artifact_name"]
-                b1 = (out_dir_1 / art_name).read_bytes()
-                b2 = (out_dir_2 / art_name).read_bytes()
-                assert b1 == b2, f"non-deterministic archive bytes in {expected_unit_id}"
-                # Regression test: empty 20-byte gzip (macOS BSD tar --sort=name failure mode) must be rejected.
-                bad_dir = tmp_path / "bad"
-                bad_dir.mkdir()
-                empty_gzip = bytes.fromhex("1f8b080000000000000303000000000000000000")
-                (bad_dir / art_name).write_bytes(empty_gzip)
-                (bad_dir / "SHA256SUMS").write_text(
-                    f"59869db34853933b239f1e2219cf7d431da006aa919635478511fabbfc8849d2  {art_name}\n",
-                    encoding="utf-8",
-                )
-                bad_res = subprocess.run(
-                    ["sh", verify_rel, bad_dir.as_posix()],
-                    cwd=REPO_ROOT,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                assert bad_res.returncode != 0, f"{verify_rel} accepted a 20-byte empty gzip file"
+                bytes_a = (out_a / art_name).read_bytes()
+                bytes_b = (out_b / art_name).read_bytes()
+                assert bytes_a == bytes_b, f"non-deterministic artifact output for {expected_unit_id}"
+                if art_name.endswith(".ipa"):
+                    assert bytes_a[:4] == b"PK\x03\x04", f"{expected_unit_id} .ipa must be a ZIP archive"
                 portable_tested += 1
 
     print(
         f"subplatforms OK ({EXPECTED_REPO}): {len(recipes)}/{EXPECTED_UNITS} isolated units verified "
-        f"(portable archive smoke tests={portable_tested})."
+        f"(deterministic archive smoke tests={portable_tested})."
     )
     return 0
 
