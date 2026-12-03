@@ -117,6 +117,31 @@ def main() -> int:
                 f"{plist_rel}: CFBundleVersion {bundle_ver!r} must equal strictly numeric "
                 f"{EXPECTED_BUILD_NUMBER!r}"
             )
+        if plist_rel == "target-ios-arm64/Info.plist":
+            if plist_data.get("UIDeviceFamily") != [1, 2]:
+                fail(f"{plist_rel}: UIDeviceFamily must declare Universal iPhone+iPad [1, 2]")
+            if not isinstance(plist_data.get("UILaunchScreen"), dict):
+                fail(f"{plist_rel}: UILaunchScreen dictionary is required for native iPadOS resolution")
+            if plist_data.get("UIRequiresFullScreen") is not False:
+                fail(f"{plist_rel}: UIRequiresFullScreen must be false for iPadOS Split View / Stage Manager")
+            expected_ipad_orientations = {
+                "UIInterfaceOrientationPortrait",
+                "UIInterfaceOrientationPortraitUpsideDown",
+                "UIInterfaceOrientationLandscapeLeft",
+                "UIInterfaceOrientationLandscapeRight",
+            }
+            ipad_orientations = set(plist_data.get("UISupportedInterfaceOrientations~ipad", []))
+            if ipad_orientations != expected_ipad_orientations:
+                fail(
+                    f"{plist_rel}: UISupportedInterfaceOrientations~ipad must declare all four "
+                    f"iPadOS multitasking orientations"
+                )
+            scene_manifest = plist_data.get("UIApplicationSceneManifest")
+            if not isinstance(scene_manifest, dict) or scene_manifest.get("UIApplicationSupportsMultipleScenes") is not True:
+                fail(
+                    f"{plist_rel}: UIApplicationSceneManifest.UIApplicationSupportsMultipleScenes "
+                    f"must be true for iPadOS Multi-Window"
+                )
 
     # 4. Target build & XCFramework scripts reference totaldrop-apple-mobile-ffi
     for script_rel in (
@@ -154,17 +179,20 @@ def main() -> int:
         if "macos-latest" in wf_text:
             fail(f"{wf_rel}: unpinned macos-latest violates ADR 0009")
 
-    # 6. Main CI workflow pinned to macos-15 (ADR 0009)
+    # 6. Main CI workflow pinned to macos-15 (ADR 0009) and tests both iPhone and iPad simulators
     ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     if "macos-latest" in ci_text:
         fail(".github/workflows/ci.yml: unpinned macos-latest violates ADR 0009")
     if EXPECTED_MACOS_RUNNER not in ci_text:
         fail(f".github/workflows/ci.yml: missing pinned {EXPECTED_MACOS_RUNNER} runner")
+    if "iPad Simulator" not in ci_text:
+        fail(".github/workflows/ci.yml: missing dedicated iPad Simulator (iPadOS) test step")
 
     print(
         f"ios-tvos versions & parity OK: app={EXPECTED_APP_VERSION} "
         f"(CFBundleVersion={EXPECTED_BUILD_NUMBER}), core={EXPECTED_CORE_VERSION}, "
-        f"runner={EXPECTED_MACOS_RUNNER}, 3-way header parity=exact, 6 subplatform units aligned."
+        f"runner={EXPECTED_MACOS_RUNNER}, 3-way header parity=exact, "
+        f"iPadOS multitasking Info.plist + iPad Simulator CI verified, 6 subplatform units aligned."
     )
     return 0
 
