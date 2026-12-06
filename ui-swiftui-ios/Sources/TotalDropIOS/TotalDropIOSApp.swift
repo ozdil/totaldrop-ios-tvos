@@ -127,6 +127,43 @@ final class ActiveBGTaskSlot: @unchecked Sendable {
     }
 }
 
+private final class SecurityScopeTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeURLs: [URL] = []
+
+    func acquire(_ url: URL) {
+        guard url.startAccessingSecurityScopedResource() else { return }
+        lock.lock()
+        activeURLs.append(url)
+        lock.unlock()
+    }
+
+    func release(_ url: URL) {
+        lock.lock()
+        guard let idx = activeURLs.firstIndex(of: url) else {
+            lock.unlock()
+            return
+        }
+        activeURLs.remove(at: idx)
+        lock.unlock()
+        url.stopAccessingSecurityScopedResource()
+    }
+
+    func releaseAll() {
+        lock.lock()
+        let urls = activeURLs
+        activeURLs.removeAll()
+        lock.unlock()
+        for url in urls {
+            url.stopAccessingSecurityScopedResource()
+        }
+    }
+
+    deinit {
+        releaseAll()
+    }
+}
+
 /// Coordinates `BGContinuedProcessingTask` (iOS 26+) and `BGProcessingTask` fallback
 /// so active transfers started by the user continue across app switches and screen lock.
 @MainActor
@@ -211,7 +248,7 @@ public final class IOSAppModel {
     public var bannerMessage: String?
 
     public var rendezvousServer: String = "wss://rendezvous.totaldrop.app"
-    public var relayServer: String = "wss://relay.totaldrop.app"
+    public var relayServer: String = "wss://relay.totaldrop.app/v0/relay"
     public var stunServer: String = "stun.cloudflare.com:3478"
     public var privacyMode: Bool = false
     public var layoutDirection: LayoutDirection = .leftToRight
@@ -220,6 +257,7 @@ public final class IOSAppModel {
 
     private let bridge: any MobileBridgeProtocol
     private let bgLifecycle = BackgroundTransferLifecycle()
+    private let securityScopes = SecurityScopeTracker()
     private var activeSessionHandle: UInt64 = 0
     private var activeSessionIsSending: Bool = false
     private var activeVerificationWords: [String] = []
@@ -548,6 +586,24 @@ public final class IOSAppModel {
         return docs.appendingPathComponent("TotalDrop", isDirectory: true)
     }
 
+    public func addImportedURLs(_ urls: [URL]) {
+        for url in urls {
+            guard !selectedURLs.contains(url) else { continue }
+            securityScopes.acquire(url)
+            selectedURLs.append(url)
+        }
+    }
+
+    public func removeSelectedURL(_ url: URL) {
+        selectedURLs.removeAll { $0 == url }
+        securityScopes.release(url)
+    }
+
+    public func clearSelectedURLs() {
+        selectedURLs.removeAll()
+        securityScopes.releaseAll()
+    }
+
     /// Parses an incoming Universal Link (`https://totaldrop.app/r#<code>`) or `totaldrop://r/<code>`
     /// through the live Rust protocol validator.
     public func handleUniversalLink(_ url: URL) {
@@ -645,20 +701,47 @@ public final class IOSAppModel {
             )
             return
         }
-        guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) else {
+        let fm = FileManager.default
+        guard let container = fm.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) else {
             return
         }
-        let manifestURL = container.appendingPathComponent("SharedInbox/manifest.json")
-        guard let rawJSON = try? String(contentsOf: manifestURL, encoding: .utf8),
+        let inbox = container.appendingPathComponent("SharedInbox", isDirectory: true)
+        let manifestURL = inbox.appendingPathComponent("manifest.json", isDirectory: false)
+        guard let attrs = try? fm.attributesOfItem(atPath: manifestURL.path),
+              let fileType = attrs[.type] as? FileAttributeType
+        else {
+            return
+        }
+        let maxManifestBytes: UInt64 = 4 * 1024 * 1024
+        guard fileType == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              size <= maxManifestBytes
+        else {
+            try? fm.removeItem(at: manifestURL)
+            bannerMessage = l10n("errorOther", fallback: "The shared items could not be verified and were ignored.")
+            return
+        }
+        let claimedURL = inbox.appendingPathComponent(".manifest-consuming-\(UUID().uuidString).json", isDirectory: false)
+        do {
+            try fm.moveItem(at: manifestURL, to: claimedURL)
+        } catch {
+            return
+        }
+        defer {
+            try? fm.removeItem(at: claimedURL)
+        }
+        guard let rawJSON = try? String(contentsOf: claimedURL, encoding: .utf8),
               let parsed = bridge.parseShareManifest(
                   manifestJSON: rawJSON,
                   appGroupRoot: container.path
               ),
               parsed.ok
         else {
+            bannerMessage = l10n("errorOther", fallback: "The shared items could not be verified and were ignored.")
             return
         }
         let entries = parsed.entries ?? []
+        clearSelectedURLs()
         selectedURLs = entries.map { URL(fileURLWithPath: $0.stagedPath) }
         if let notice = parsed.notice, !notice.isEmpty {
             bannerMessage = notice
@@ -1010,7 +1093,7 @@ struct IOSSettingsView: View {
                     .autocorrectionDisabled()
             }
             Section("Relay Server") {
-                TextField("wss://relay.totaldrop.app", text: $model.relayServer)
+                TextField("wss://relay.totaldrop.app/v0/relay", text: $model.relayServer)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
