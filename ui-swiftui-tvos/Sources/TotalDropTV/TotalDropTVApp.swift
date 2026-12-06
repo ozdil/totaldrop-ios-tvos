@@ -66,7 +66,7 @@ public final class TvAppModel {
     public var sendNoteText: String = "Shared from Apple TV via TotalDrop"
     public var strongerCode: Bool = false
     public var rendezvousServer: String = "wss://rendezvous.totaldrop.app"
-    public var relayServer: String = "wss://relay.totaldrop.app"
+    public var relayServer: String = "wss://relay.totaldrop.app/v0/relay"
     public var stunServer: String = "stun.cloudflare.com:3478"
     public var privacyMode: Bool = false
 

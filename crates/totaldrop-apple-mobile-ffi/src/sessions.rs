@@ -164,11 +164,15 @@ struct SessionContext {
     strings: Strings,
 }
 
+struct PendingDecision {
+    tx: oneshot::Sender<OfferDecision>,
+    is_text: bool,
+}
+
 struct SessionEntry {
     stop: MobileStopToken,
     events: Mutex<VecDeque<MobileSessionEvent>>,
-    pending_decision: Mutex<Option<oneshot::Sender<OfferDecision>>>,
-    pending_is_text: Mutex<Option<bool>>,
+    pending_decision: Mutex<Option<PendingDecision>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -178,7 +182,6 @@ impl SessionEntry {
             stop: MobileStopToken::new(),
             events: Mutex::new(VecDeque::new()),
             pending_decision: Mutex::new(None),
-            pending_is_text: Mutex::new(None),
             task: Mutex::new(None),
         })
     }
@@ -215,11 +218,8 @@ impl SessionEntry {
     }
 
     fn set_pending_decision(&self, tx: oneshot::Sender<OfferDecision>, is_text: bool) {
-        if let Ok(mut slot) = self.pending_is_text.lock() {
-            *slot = Some(is_text);
-        }
         if let Ok(mut slot) = self.pending_decision.lock() {
-            *slot = Some(tx);
+            *slot = Some(PendingDecision { tx, is_text });
         }
     }
 
@@ -227,20 +227,10 @@ impl SessionEntry {
         if let Ok(mut slot) = self.pending_decision.lock() {
             *slot = None;
         }
-        if let Ok(mut slot) = self.pending_is_text.lock() {
-            *slot = None;
-        }
     }
 
-    fn take_pending_decision(&self) -> Option<(oneshot::Sender<OfferDecision>, bool)> {
-        let tx = self.pending_decision.lock().ok()?.take()?;
-        let is_text = self
-            .pending_is_text
-            .lock()
-            .ok()
-            .and_then(|mut s| s.take())
-            .unwrap_or(false);
-        Some((tx, is_text))
+    fn take_pending_decision(&self) -> Option<PendingDecision> {
+        self.pending_decision.lock().ok()?.take()
     }
 }
 
@@ -655,22 +645,25 @@ pub(crate) fn accept_offer(handle: u64, dest_dir: Option<PathBuf>) -> i32 {
     let Some(entry) = lookup_session(handle) else {
         return FFI_ERR_INVALID_HANDLE;
     };
-    let is_text = entry
-        .pending_is_text
-        .lock()
-        .ok()
-        .and_then(|slot| *slot)
-        .unwrap_or(false);
-    if !is_text {
-        let Some(ref dir) = dest_dir else {
-            return FFI_ERR_INVALID_ARG;
+    let tx = {
+        let Ok(mut slot) = entry.pending_decision.lock() else {
+            return FFI_ERR_INVALID_STATE;
         };
-        if dir.as_os_str().is_empty() {
-            return FFI_ERR_INVALID_ARG;
+        let Some(pending) = slot.as_ref() else {
+            return FFI_ERR_INVALID_STATE;
+        };
+        if !pending.is_text {
+            let Some(ref dir) = dest_dir else {
+                return FFI_ERR_INVALID_ARG;
+            };
+            if dir.as_os_str().is_empty() {
+                return FFI_ERR_INVALID_ARG;
+            }
         }
-    }
-    let Some((tx, _)) = entry.take_pending_decision() else {
-        return FFI_ERR_INVALID_STATE;
+        match slot.take() {
+            Some(pending) => pending.tx,
+            None => return FFI_ERR_INVALID_STATE,
+        }
     };
     match tx.send(OfferDecision::Accept { dest_dir }) {
         Ok(()) => FFI_OK,
@@ -682,10 +675,10 @@ pub(crate) fn decline_offer(handle: u64) -> i32 {
     let Some(entry) = lookup_session(handle) else {
         return FFI_ERR_INVALID_HANDLE;
     };
-    let Some((tx, _)) = entry.take_pending_decision() else {
+    let Some(pending) = entry.take_pending_decision() else {
         return FFI_ERR_INVALID_STATE;
     };
-    match tx.send(OfferDecision::Decline) {
+    match pending.tx.send(OfferDecision::Decline) {
         Ok(()) => FFI_OK,
         Err(_) => FFI_ERR_INVALID_STATE,
     }
