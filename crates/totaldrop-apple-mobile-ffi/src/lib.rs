@@ -806,6 +806,57 @@ pub unsafe extern "C" fn totaldrop_mobile_format_progress_json(
     })
 }
 
+#[derive(Serialize)]
+struct ValidateServerUrlDto {
+    ok: bool,
+    valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    normalized: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+/// Validates and normalizes a rendezvous or relay server URL (`wss://` or
+/// loopback `ws://`) through [`totaldrop_apple_mobile_bridge::MobileTransferConfig::validate_server_url`].
+///
+/// # Safety
+///
+/// `raw_url` must either be null or point to a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totaldrop_mobile_validate_server_url_json(
+    raw_url: *const c_char,
+) -> *mut c_char {
+    guard_ffi_json(|| {
+        // SAFETY: Forwarded from this function's safety contract.
+        let url_opt = match unsafe { read_optional_c_str(raw_url) } {
+            Ok(v) => v,
+            Err(msg) => return error_json("invalid_utf8", Some("settingsServerInvalid"), msg),
+        };
+        let Some(url) = url_opt else {
+            return error_json(
+                "null_pointer",
+                Some("settingsServerInvalid"),
+                "raw_url must not be null",
+            );
+        };
+        let dto = match MobileTransferConfig::validate_server_url(url) {
+            Ok(normalized) => ValidateServerUrlDto {
+                ok: true,
+                valid: true,
+                normalized: Some(normalized),
+                reason: None,
+            },
+            Err(reason) => ValidateServerUrlDto {
+                ok: true,
+                valid: false,
+                normalized: None,
+                reason: Some(reason),
+            },
+        };
+        serialize_or_error(&dto)
+    })
+}
+
 /// Starts an asynchronous file/folder send session.
 ///
 /// # Safety
@@ -1486,5 +1537,34 @@ mod tests {
 
         rv_task.abort();
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn validate_server_url_ffi_contract() {
+        let ok_res = take_json(unsafe {
+            totaldrop_mobile_validate_server_url_json(
+                cstr("  wss://relay.totaldrop.app/v0/relay  ").as_ptr(),
+            )
+        });
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_res["valid"], true);
+        assert_eq!(ok_res["normalized"], "wss://relay.totaldrop.app/v0/relay");
+
+        let bad_scheme = take_json(unsafe {
+            totaldrop_mobile_validate_server_url_json(cstr("http://insecure.example").as_ptr())
+        });
+        assert_eq!(bad_scheme["ok"], true);
+        assert_eq!(bad_scheme["valid"], false);
+
+        let bad_bidi = take_json(unsafe {
+            totaldrop_mobile_validate_server_url_json(
+                cstr("wss://rendezvous.example/\u{202E}bad").as_ptr(),
+            )
+        });
+        assert_eq!(bad_bidi["ok"], true);
+        assert_eq!(bad_bidi["valid"], false);
+
+        let null_res = take_json(unsafe { totaldrop_mobile_validate_server_url_json(ptr::null()) });
+        assert_eq!(null_res["ok"], false);
     }
 }

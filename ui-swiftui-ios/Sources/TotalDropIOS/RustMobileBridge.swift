@@ -212,6 +212,14 @@ public struct RustMobileFormattedProgress: Codable, Equatable, Sendable {
     }
 }
 
+/// Server URL validation result returned by `totaldrop_mobile_validate_server_url_json`.
+public struct RustMobileServerURLValidation: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let valid: Bool
+    public let normalized: String?
+    public let reason: String?
+}
+
 /// Network and privacy transfer configuration serialized to Rust.
 public struct RustMobileTransferConfig: Codable, Equatable, Sendable {
     public let server: String
@@ -528,6 +536,7 @@ public protocol MobileBridgeProtocol: Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> RustMobileFormattedProgress?
+    func validateServerURL(_ rawURL: String) -> RustMobileServerURLValidation?
     func startSendFiles(
         paths: [String],
         config: RustMobileTransferConfig,
@@ -658,6 +667,13 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
                     totaldrop_mobile_format_progress_json(doneBytes, totalBytes, langsPtr, numPtr)
                 )
             }
+        }
+        return decodeJSON(raw)
+    }
+
+    public func validateServerURL(_ rawURL: String) -> RustMobileServerURLValidation? {
+        let raw = rawURL.withCString { ptr in
+            takeRustString(totaldrop_mobile_validate_server_url_json(ptr))
         }
         return decodeJSON(raw)
     }

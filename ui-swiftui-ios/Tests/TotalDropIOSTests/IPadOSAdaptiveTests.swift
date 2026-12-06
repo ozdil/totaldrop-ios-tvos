@@ -120,6 +120,14 @@ struct IPadOSAdaptiveTests {
         #expect(windowB.handleDroppedItems([.text("allowed after release")]))
         #expect(windowB.sendMode == .text)
         #expect(windowB.sendTextDraft == "allowed after release")
+
+        // Closing/dismissing an active iPadOS scene must release coordinator ownership
+        // immediately so remaining windows never deadlock.
+        #expect(coordinator.tryClaim(windowID: windowA.windowID))
+        #expect(windowB.isAnyTransferBusy)
+        windowA.handleSceneDismissal()
+        #expect(coordinator.activeWindowID == nil)
+        #expect(!windowB.isAnyTransferBusy)
     }
 
     @Test("Stages cross-app Drag & Drop files, deduplicates collisions, and cleans up temp folders")
@@ -138,19 +146,27 @@ struct IPadOSAdaptiveTests {
             .appendingPathComponent("TotalDropDropStaging", isDirectory: true)
         let tempDirA = stagingRoot.appendingPathComponent("Test-\(UUID().uuidString)", isDirectory: true)
         let tempDirB = stagingRoot.appendingPathComponent("Test-\(UUID().uuidString)", isDirectory: true)
+        let tempDirDup = stagingRoot.appendingPathComponent("Test-\(UUID().uuidString)", isDirectory: true)
+        let tempDirBusy = stagingRoot.appendingPathComponent("Test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDirA, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: tempDirB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempDirDup, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempDirBusy, withIntermediateDirectories: true)
         defer {
             try? FileManager.default.removeItem(at: tempDirA)
             try? FileManager.default.removeItem(at: tempDirB)
+            try? FileManager.default.removeItem(at: tempDirDup)
+            try? FileManager.default.removeItem(at: tempDirBusy)
         }
 
         let file1 = tempDirA.appendingPathComponent("Report.pdf")
-        let collision = tempDirB.appendingPathComponent("report.pdf")
+        let collision = tempDirDup.appendingPathComponent("report.pdf")
         let bidiFile = tempDirB.appendingPathComponent("photo\u{202E}gpj.app")
+        let busyFile = tempDirBusy.appendingPathComponent("blocked.txt")
         try Data("pdf".utf8).write(to: file1)
         try Data("dup".utf8).write(to: collision)
         try Data("img".utf8).write(to: bidiFile)
+        try Data("busy".utf8).write(to: busyFile)
 
         let accepted = model.handleDroppedItems([
             .file(file1),
@@ -163,6 +179,15 @@ struct IPadOSAdaptiveTests {
         #expect(model.selectedURLs.count == 2)
         #expect(model.displayFilename(for: bidiFile) == "photo<U+202E>gpj.app")
         #expect(model.bannerMessage != nil)
+        // Rejected duplicate drop staging directory must be cleaned immediately.
+        #expect(!FileManager.default.fileExists(atPath: tempDirDup.path))
+
+        // Rejected busy drop staging directory must also be cleaned immediately.
+        let otherWindow = UUID()
+        #expect(coordinator.tryClaim(windowID: otherWindow))
+        #expect(!model.handleDroppedItems([.file(busyFile)]))
+        #expect(!FileManager.default.fileExists(atPath: tempDirBusy.path))
+        coordinator.release(windowID: otherWindow)
 
         model.clearSelectedFiles()
         #expect(model.selectedURLs.isEmpty)
@@ -216,7 +241,13 @@ struct IPadOSAdaptiveTests {
 
         model.rendezvousServer = "http://insecure.example"
         #expect(!model.isRendezvousServerValid)
+        // Rust validator rejects malformed or Bidi-spoofed wss:// URLs too.
+        model.rendezvousServer = "wss://rendezvous.example/\u{202E}bad"
+        #expect(!model.isRendezvousServerValid)
+        model.relayServer = "wss://relay.example/\u{202E}bad"
+        #expect(!model.isRelayServerValid)
         model.resetDefaultServers()
+        #expect(model.relayServer == "wss://relay.totaldrop.app/v0/relay")
         #expect(model.isRendezvousServerValid)
         #expect(model.isRelayServerValid)
     }

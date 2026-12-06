@@ -132,7 +132,7 @@ struct AdaptiveWorkspaceColumns<Primary: View, Secondary: View>: View {
 }
 
 /// Displays English transfer codes and 4-word verification phrases strictly left-to-right
-/// inside right-to-left locales (`ar`, `fa`, `he`, `ur`) per `docs/tasarim.md`.
+/// inside right-to-left locales (`ar`, `fa`, `he`, `ur`) per `docs/design.md`.
 struct LtrIsolatedText: View {
     let text: String
 
@@ -164,26 +164,40 @@ public enum DroppedTransferItem: Transferable, Equatable, Sendable {
                 }
             }
             let fm = FileManager()
-            let stagingDir = fm.temporaryDirectory
-                .appendingPathComponent("TotalDropDropStaging", isDirectory: true)
-                .appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            // Reject symlinks before staging into the sandbox container.
+            if let sourceAttrs = try? fm.attributesOfItem(atPath: received.file.path),
+               (sourceAttrs[.type] as? FileAttributeType) == .typeSymbolicLink
+            {
+                throw CocoaError(.fileReadNoPermission)
+            }
 
             let safeName = received.file.lastPathComponent.precomposedStringWithCanonicalMapping
             guard !safeName.isEmpty,
                   safeName != ".",
                   safeName != "..",
-                  !safeName.contains("/")
+                  !safeName.contains("/"),
+                  !safeName.contains("\\"),
+                  !safeName.contains("\0")
             else {
                 throw CocoaError(.fileReadInvalidFileName)
             }
 
+            let stagingDir = fm.temporaryDirectory
+                .appendingPathComponent("TotalDropDropStaging", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
             let destination = stagingDir.appendingPathComponent(safeName)
-            if fm.fileExists(atPath: destination.path) {
-                try fm.removeItem(at: destination)
+            do {
+                if fm.fileExists(atPath: destination.path) {
+                    try fm.removeItem(at: destination)
+                }
+                try fm.copyItem(at: received.file, to: destination)
+                return DroppedTransferItem.file(destination)
+            } catch {
+                try? fm.removeItem(at: stagingDir)
+                throw error
             }
-            try fm.copyItem(at: received.file, to: destination)
-            return DroppedTransferItem.file(destination)
         }
         ProxyRepresentation(importing: { (text: String) in
             DroppedTransferItem.text(text)
