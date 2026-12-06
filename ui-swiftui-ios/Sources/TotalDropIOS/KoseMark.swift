@@ -4,7 +4,7 @@
 import SwiftUI
 
 /// Exact geometry, colour, and quarter-turn motion math for the TotalDrop
-/// Köşe mark (`docs/tasarim.md` §2).
+/// Köşe mark (`docs/design.md` §2).
 public enum KoseMarkSpec {
     /// Logical square canvas size (`112 × 112`).
     public static let canvasSize: Double = 112.0
@@ -180,7 +180,7 @@ private struct KoseDoneCheckShape: Shape {
     }
 }
 
-/// Native SwiftUI Köşe brand mark view adhering to `docs/tasarim.md` §2:
+/// Native SwiftUI Köşe brand mark view adhering to `docs/design.md` §2:
 /// flat single colour (no shadow, gradient, or frame), never mirrored in RTL,
 /// quarter-turn clockwise animation only while transferring, and static under Reduce Motion.
 public struct KoseMarkView: View {

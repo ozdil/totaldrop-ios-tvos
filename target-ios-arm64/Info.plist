@@ -24,6 +24,8 @@
   <string>6</string>
   <key>TotalDropDisplayVersion</key>
   <string>0.3.0-beta.6</string>
+  <key>ITSAppUsesNonExemptEncryption</key>
+  <true/>
   <key>LSRequiresIPhoneOS</key>
   <true/>
   <key>MinimumOSVersion</key>

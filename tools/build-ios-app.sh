@@ -59,15 +59,51 @@ if [ ! -d "${XCF_PATH}" ]; then
   exit 1
 fi
 
-if ! command -v xcodegen >/dev/null 2>&1; then
-  echo "==> Installing xcodegen via Homebrew"
-  HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
-fi
+XCODEGEN_VERSION="2.49.0"
+XCODEGEN_URL="https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+XCODEGEN_SHA256="ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53"
+
+resolve_pinned_xcodegen() {
+  local tools_root="${DIST_DIR}/.tools/xcodegen-${XCODEGEN_VERSION}"
+  local pinned_bin="${tools_root}/xcodegen/bin/xcodegen"
+  if [ -x "${pinned_bin}" ]; then
+    printf '%s\n' "${pinned_bin}"
+    return 0
+  fi
+
+  mkdir -p "${tools_root}"
+  local archive="${tools_root}/xcodegen.zip"
+  echo "==> Downloading SHA-256-pinned XcodeGen ${XCODEGEN_VERSION}" >&2
+  curl -fsSL --retry 3 --proto '=https' --tlsv1.2 "${XCODEGEN_URL}" -o "${archive}"
+
+  local actual_sha256
+  if command -v shasum >/dev/null 2>&1; then
+    actual_sha256="$(shasum -a 256 "${archive}" | awk '{print $1}')"
+  else
+    actual_sha256="$(sha256sum "${archive}" | awk '{print $1}')"
+  fi
+  if [ "${actual_sha256}" != "${XCODEGEN_SHA256}" ]; then
+    rm -f "${archive}"
+    echo "error: XcodeGen ${XCODEGEN_VERSION} SHA-256 mismatch (expected ${XCODEGEN_SHA256}, got ${actual_sha256})" >&2
+    exit 1
+  fi
+
+  rm -rf "${tools_root}/xcodegen"
+  unzip -q "${archive}" -d "${tools_root}"
+  rm -f "${archive}"
+  if [ ! -x "${pinned_bin}" ]; then
+    echo "error: extracted XcodeGen archive missing executable ${pinned_bin}" >&2
+    exit 1
+  fi
+  printf '%s\n' "${pinned_bin}"
+}
+
+XCODEGEN_BIN="$(resolve_pinned_xcodegen)"
 
 echo "==> Generating TotalDropIOS.xcodeproj from ui-swiftui-ios/project.yml"
 (
   cd "${IOS_DIR}"
-  xcodegen generate --spec project.yml --project .
+  "${XCODEGEN_BIN}" generate --spec project.yml --project .
 )
 
 DERIVED_DATA="${DIST_DIR}/DerivedData-iOS"
@@ -116,6 +152,7 @@ with zipfile.ZipFile(ipa_out, "w", compression=zipfile.ZIP_DEFLATED, compresslev
 print(f"Packaged deterministic IPA: {ipa_out} ({len(files)} files)")
 PY
   write_sha256 "$(dirname "${ipa_out}")" "$(basename "${ipa_out}")" "$(basename "${ipa_out}").sha256"
+  write_sha256 "$(dirname "${ipa_out}")" "$(basename "${ipa_out}")" "SHA256SUMS"
 }
 
 case "${MODE}" in

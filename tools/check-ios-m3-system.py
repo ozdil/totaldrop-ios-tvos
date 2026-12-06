@@ -70,6 +70,7 @@ def check_privacy_manifest() -> None:
         "NSPrivacyAccessedAPICategoryUserDefaults": "CA92.1",
         "NSPrivacyAccessedAPICategoryFileTimestamp": "C617.1",
         "NSPrivacyAccessedAPICategoryDiskSpace": "E174.1",
+        "NSPrivacyAccessedAPICategorySystemBootTime": "35F9.1",
     }
     for api_type, reason in expected.items():
         if reason not in by_type.get(api_type, set()):

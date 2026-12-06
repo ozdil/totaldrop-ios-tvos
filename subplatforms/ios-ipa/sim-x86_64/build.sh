@@ -41,6 +41,8 @@ out_tgz = Path(sys.argv[2]).resolve()
 epoch = int(sys.argv[3])
 
 files = sorted(p for p in stage_root.rglob("*") if p.is_file() and not p.is_symlink())
+if not files:
+    raise SystemExit("error: staging directory contains no regular files")
 with out_tgz.open("wb") as raw_fh:
     with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, compresslevel=9, mtime=0) as gz_fh:
         with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as tf:

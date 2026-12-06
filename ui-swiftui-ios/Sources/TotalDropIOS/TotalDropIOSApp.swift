@@ -312,7 +312,81 @@ public final class IOSAppModel {
             url.stopAccessingSecurityScopedResource()
         }
         if stagedTemporaryURLs.remove(url) != nil {
-            try? FileManager.default.removeItem(at: url)
+            let fm = FileManager.default
+            try? fm.removeItem(at: url)
+            pruneEmptyStagedParents(of: url, fileManager: fm)
+        }
+    }
+
+    private func pruneEmptyStagedParents(of fileURL: URL, fileManager fm: FileManager) {
+        let stopRoots: [URL] = [
+            resolvedAppGroupContainer?.appendingPathComponent("SharedInbox", isDirectory: true),
+            fm.temporaryDirectory,
+        ].compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL }
+
+        var dir = fileURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        for _ in 0..<4 {
+            guard !stopRoots.contains(dir) else { break }
+            let withinStopRoot = stopRoots.contains { root in
+                let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+                return dir.path.hasPrefix(prefix)
+            }
+            guard withinStopRoot else { break }
+            guard let contents = try? fm.contentsOfDirectory(atPath: dir.path), contents.isEmpty else {
+                break
+            }
+            try? fm.removeItem(at: dir)
+            dir = dir.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        }
+    }
+
+    private func cleanupRejectedBatchDirectories(
+        rawJSON: String,
+        inbox: URL,
+        fileManager fm: FileManager
+    ) {
+        guard let data = rawJSON.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = json["entries"] as? [[String: Any]]
+        else {
+            return
+        }
+        let canonicalInbox = inbox.resolvingSymlinksInPath().standardizedFileURL
+        let inboxPrefix = canonicalInbox.path.hasSuffix("/") ? canonicalInbox.path : canonicalInbox.path + "/"
+        let activePaths = Set(selectedURLs.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
+
+        var batchDirsToRemove = Set<URL>()
+        for entry in entries {
+            guard let rawPath = entry["stagedPath"] as? String,
+                  !rawPath.isEmpty,
+                  !rawPath.contains("\0"),
+                  !rawPath.split(separator: "/").contains("..")
+            else {
+                continue
+            }
+            let candidate = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL
+            guard candidate.path.hasPrefix(inboxPrefix) else { continue }
+            let suffix = String(candidate.path.dropFirst(inboxPrefix.count))
+            guard let firstSegment = suffix.split(separator: "/").first.map(String.init),
+                  !firstSegment.isEmpty,
+                  firstSegment != "manifest.json",
+                  !firstSegment.hasPrefix(".manifest-consuming-")
+            else {
+                continue
+            }
+            let batchDir = canonicalInbox.appendingPathComponent(firstSegment, isDirectory: true)
+            let batchPrefix = batchDir.path.hasSuffix("/") ? batchDir.path : batchDir.path + "/"
+            let hasActiveTransferFile = activePaths.contains { $0.hasPrefix(batchPrefix) }
+            if !hasActiveTransferFile {
+                batchDirsToRemove.insert(batchDir)
+            }
+        }
+        for dir in batchDirsToRemove {
+            if let attrs = try? fm.attributesOfItem(atPath: dir.path),
+               (attrs[.type] as? FileAttributeType) == .typeDirectory
+            {
+                try? fm.removeItem(at: dir)
+            }
         }
     }
 
@@ -444,34 +518,60 @@ public final class IOSAppModel {
         return raw
     }
 
-    /// Reads, Rust-validates, and consumes a pending Share Extension `manifest.json`
+    /// Reads, Rust-validates, and atomically consumes a pending Share Extension `manifest.json`
     /// from the shared App Group (`group.app.totaldrop.ios/SharedInbox`).
     @discardableResult
     public func ingestShareExtensionManifest() -> Bool {
+        let fm = FileManager.default
         guard let container = resolvedAppGroupContainer else {
             return false
         }
-        let manifestURL = container.appendingPathComponent("SharedInbox/manifest.json")
-        guard FileManager.default.fileExists(atPath: manifestURL.path) else {
+        let inbox = container.appendingPathComponent("SharedInbox", isDirectory: true)
+        let manifestURL = inbox.appendingPathComponent("manifest.json", isDirectory: false)
+        guard let attrs = try? fm.attributesOfItem(atPath: manifestURL.path),
+              let fileType = attrs[.type] as? FileAttributeType
+        else {
             return false
         }
         guard !phase.isBusy else {
             bannerMessage = l10n("shareBusy")
             return false
         }
-        guard let rawJSON = try? String(contentsOf: manifestURL, encoding: .utf8),
-              let parsed = bridge.parseShareManifest(
-                  manifestJSON: rawJSON,
-                  appGroupRoot: container.path
-              ),
-              parsed.ok
+        let maxManifestBytes: UInt64 = 4 * 1024 * 1024
+        guard fileType == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              size <= maxManifestBytes
         else {
-            try? FileManager.default.removeItem(at: manifestURL)
+            try? fm.removeItem(at: manifestURL)
+            bannerMessage = l10n("errorOther")
             return false
         }
-        try? FileManager.default.removeItem(at: manifestURL)
+        let claimedURL = inbox.appendingPathComponent(".manifest-consuming-\(UUID().uuidString).json", isDirectory: false)
+        do {
+            try fm.moveItem(at: manifestURL, to: claimedURL)
+        } catch {
+            return false
+        }
+        defer {
+            try? fm.removeItem(at: claimedURL)
+        }
+        guard let rawJSON = try? String(contentsOf: claimedURL, encoding: .utf8) else {
+            bannerMessage = l10n("errorOther")
+            return false
+        }
+        guard let parsed = bridge.parseShareManifest(
+            manifestJSON: rawJSON,
+            appGroupRoot: container.path
+        ),
+            parsed.ok
+        else {
+            cleanupRejectedBatchDirectories(rawJSON: rawJSON, inbox: inbox, fileManager: fm)
+            bannerMessage = l10n("errorOther")
+            return false
+        }
         let entries = parsed.entries ?? []
         guard !entries.isEmpty else {
+            cleanupRejectedBatchDirectories(rawJSON: rawJSON, inbox: inbox, fileManager: fm)
             if let skipped = parsed.skipped, !skipped.isEmpty {
                 bannerMessage = formatMessage(
                     "shareSkipped",
@@ -496,7 +596,7 @@ public final class IOSAppModel {
     }
 
     /// Loads and consumes any Rust-verified background expiration checkpoint saved
-    /// while the app was suspended (`group.app.totaldrop.ios/SharedInbox/checkpoint.json`).
+    /// while the app was suspended (`group.app.totaldrop.ios/Checkpoints/checkpoint.json`).
     @discardableResult
     public func restoreInterruptedCheckpointIfPresent() -> RustMobileCheckpoint? {
         guard let container = resolvedAppGroupContainer,

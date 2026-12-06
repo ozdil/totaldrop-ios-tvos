@@ -106,7 +106,7 @@ public struct ShareExtensionView: View {
                             Image(systemName: "doc.fill")
                                 .foregroundStyle(.tint)
                                 .accessibilityHidden(true)
-                            Text(name)
+                            Text(ShareExtensionManifestStaging.sanitizeUntrustedText(name))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(10)
@@ -134,24 +134,32 @@ public struct ShareExtensionView: View {
     }
 }
 
-/// Result returned after staging shared attachments into `group.app.totaldrop.ios/SharedInbox`.
+/// Result returned after staging shared attachments into `group.app.totaldrop.ios/SharedInbox/<batchID>`.
 public struct ShareStagingResult: Equatable, Sendable {
     public let names: [String]
     public let skipped: Int
     public let totalBytes: UInt64
     public let manifestURL: URL?
+    public let batchID: String?
 
-    public init(names: [String], skipped: Int, totalBytes: UInt64, manifestURL: URL?) {
+    public init(
+        names: [String],
+        skipped: Int,
+        totalBytes: UInt64,
+        manifestURL: URL?,
+        batchID: String? = nil
+    ) {
         self.names = names
         self.skipped = skipped
         self.totalBytes = totalBytes
         self.manifestURL = manifestURL
+        self.batchID = batchID
     }
 }
 
-/// Helper that stages security-scoped `URL`s and shared text into
-/// `group.app.totaldrop.ios/SharedInbox` and writes a strict `manifest.json`
-/// validated by Rust `parse_ios_share_manifest_json` (`totaldrop-apple-mobile-bridge`).
+/// Helper that stages security-scoped `URL`s and shared text into isolated per-batch
+/// directories under `group.app.totaldrop.ios/SharedInbox/<batchUUID>/` and writes a strict
+/// `manifest.json` validated by Rust `parse_ios_share_manifest_json` (`totaldrop-apple-mobile-bridge`).
 public enum ShareExtensionManifestStaging {
     public static let appGroupID = "group.app.totaldrop.ios"
     public static let inboxDirectoryName = "SharedInbox"
@@ -160,10 +168,75 @@ public enum ShareExtensionManifestStaging {
     private static let protocolChunkSize: UInt64 = 1_048_576
     private static let maxStagedEntries = 100_000
 
-    /// Removes any stale staged files and manifest from `SharedInbox`.
-    public static func cleanupInbox(containerRoot: URL) {
+    private static let windowsReservedNames: Set<String> = [
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ]
+
+    private static let forbiddenFilenameScalars: Set<Unicode.Scalar> = [
+        "/", "\\", "\u{0000}", ":", "<", ">", "\"", "|", "?", "*",
+    ]
+
+    private static func isBidiControlScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        return v == 0x061C
+            || v == 0x200E
+            || v == 0x200F
+            || (0x202A...0x202E).contains(v)
+            || (0x2066...0x2069).contains(v)
+    }
+
+    private static func isHiddenOrControlScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        if v == 0x200C || v == 0x200D {
+            return false
+        }
+        if (0xFDD0...0xFDEF).contains(v) || (v & 0xFFFE) == 0xFFFE {
+            return true
+        }
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Reveals control, Bidi, format, separator, and noncharacter scalars as `<U+XXXX>`
+    /// matching `totaldrop_l10n::reveal_controls` before rendering untrusted strings.
+    public static func sanitizeUntrustedText(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count)
+        for scalar in raw.unicodeScalars {
+            if isHiddenOrControlScalar(scalar) {
+                let hex = String(scalar.value, radix: 16, uppercase: true)
+                let padded = hex.count < 4 ? String(repeating: "0", count: 4 - hex.count) + hex : hex
+                out.append("<U+\(padded)>")
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
+    /// Removes only a specific staged batch directory and `manifest.json` without touching
+    /// sibling in-flight batches or `Checkpoints/`.
+    public static func cleanupBatch(batchID: String?, containerRoot: URL) {
+        let fm = FileManager.default
         let inbox = containerRoot.appendingPathComponent(inboxDirectoryName, isDirectory: true)
-        try? FileManager.default.removeItem(at: inbox)
+        let manifestURL = inbox.appendingPathComponent(manifestFileName, isDirectory: false)
+        try? fm.removeItem(at: manifestURL)
+        if let batchID, isSafeSingleFilename(batchID) {
+            let batchDir = inbox.appendingPathComponent(batchID, isDirectory: true)
+            try? fm.removeItem(at: batchDir)
+        }
+    }
+
+    /// Removes the pending `manifest.json` from `SharedInbox` without wiping active sibling
+    /// transfer batches or `Checkpoints/`.
+    public static func cleanupInbox(containerRoot: URL) {
+        cleanupBatch(batchID: nil, containerRoot: containerRoot)
     }
 
     /// Computes TotalDrop protocol chunk count matching `totaldrop_proto::chunk_count`.
@@ -174,22 +247,35 @@ public enum ShareExtensionManifestStaging {
         return ((byteSize - 1) / protocolChunkSize) + 1
     }
 
-    /// Validates whether a single filename segment is safe to stage into `SharedInbox`.
-    private static func isSafeSingleFilename(_ name: String) -> Bool {
-        guard !name.isEmpty,
-              name != ".",
-              name != "..",
-              !name.contains("/"),
-              !name.contains("\\"),
-              !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
-        else {
+    /// Validates whether a single filename segment conforms strictly to `totaldrop_proto::validate_path`.
+    public static func isSafeSingleFilename(_ raw: String) -> Bool {
+        let seg = raw.precomposedStringWithCanonicalMapping
+        guard !seg.isEmpty, seg != ".", seg != "..", seg.utf8.count <= 255 else {
             return false
         }
-        return name.utf8.count <= 255
+        if seg.hasSuffix(".") || seg.hasSuffix(" ") {
+            return false
+        }
+        for scalar in seg.unicodeScalars {
+            if forbiddenFilenameScalars.contains(scalar)
+                || isBidiControlScalar(scalar)
+                || isHiddenOrControlScalar(scalar)
+            {
+                return false
+            }
+        }
+        var trimmedStem = seg.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        while let lastScalar = trimmedStem.unicodeScalars.last, lastScalar.properties.isWhitespace {
+            trimmedStem.unicodeScalars.removeLast()
+        }
+        if windowsReservedNames.contains(trimmedStem.uppercased()) {
+            return false
+        }
+        return true
     }
 
-    /// Stages security-scoped file URLs into a fresh `SharedInbox` and atomically writes
-    /// `manifest.json` matching every invariant checked by Rust `handoff.rs`.
+    /// Stages security-scoped file URLs into an isolated `SharedInbox/<batchUUID>/` batch and
+    /// atomically writes `manifest.json` matching every invariant checked by Rust `handoff.rs`.
     public static func stageSecurityScopedURLs(
         _ urls: [URL],
         containerRoot: URL
@@ -198,14 +284,17 @@ public enum ShareExtensionManifestStaging {
         return (result.names, result.skipped)
     }
 
-    /// Full staging implementation returning names, skipped count, total bytes, and manifest URL.
+    /// Full staging implementation returning names, skipped count, total bytes, manifest URL,
+    /// and isolated `batchID`.
     public static func stageFiles(
         _ urls: [URL],
         containerRoot: URL
     ) -> ShareStagingResult {
-        cleanupInbox(containerRoot: containerRoot)
+        let fm = FileManager.default
         let inbox = containerRoot.appendingPathComponent(inboxDirectoryName, isDirectory: true)
-        try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        let batchID = UUID().uuidString
+        let batchDir = inbox.appendingPathComponent(batchID, isDirectory: true)
+        try? fm.createDirectory(at: batchDir, withIntermediateDirectories: true)
 
         var entries: [[String: Any]] = []
         var skippedRecords: [[String: String]] = []
@@ -246,15 +335,34 @@ public enum ShareExtensionManifestStaging {
                 continue
             }
 
-            let slotDir = inbox.appendingPathComponent("\(index)", isDirectory: true)
+            // Reject symlinks and non-regular files before copying into the App Group container.
+            guard let sourceAttrs = try? fm.attributesOfItem(atPath: url.path),
+                  (sourceAttrs[.type] as? FileAttributeType) == .typeRegular
+            else {
+                skippedRecords.append([
+                    "originalName": rawName,
+                    "reason": "unsafeName",
+                ])
+                continue
+            }
+
+            let slotDir = batchDir.appendingPathComponent("\(index)", isDirectory: true)
             let dest = slotDir.appendingPathComponent(safeName)
             do {
-                try FileManager.default.createDirectory(at: slotDir, withIntermediateDirectories: true)
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
+                try fm.createDirectory(at: slotDir, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: dest.path) {
+                    try fm.removeItem(at: dest)
                 }
-                try FileManager.default.copyItem(at: url, to: dest)
-                let attrs = try FileManager.default.attributesOfItem(atPath: dest.path)
+                try fm.copyItem(at: url, to: dest)
+                let attrs = try fm.attributesOfItem(atPath: dest.path)
+                guard (attrs[.type] as? FileAttributeType) == .typeRegular else {
+                    try? fm.removeItem(at: slotDir)
+                    skippedRecords.append([
+                        "originalName": rawName,
+                        "reason": "unsafeName",
+                    ])
+                    continue
+                }
                 let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
                 let chunks = protocolChunkCount(byteSize: size)
                 seenCollisionKeys.insert(collisionKey)
@@ -268,11 +376,16 @@ public enum ShareExtensionManifestStaging {
                     "chunks": chunks,
                 ])
             } catch {
+                try? fm.removeItem(at: slotDir)
                 skippedRecords.append([
                     "originalName": rawName,
                     "reason": "securityScopeDenied",
                 ])
             }
+        }
+
+        if entries.isEmpty {
+            try? fm.removeItem(at: batchDir)
         }
 
         let manifest: [String: Any] = [
@@ -288,17 +401,22 @@ public enum ShareExtensionManifestStaging {
             let target = inbox.appendingPathComponent(manifestFileName)
             if (try? data.write(to: target, options: [.atomic])) != nil {
                 manifestURL = target
+            } else {
+                try? fm.removeItem(at: batchDir)
             }
+        } else {
+            try? fm.removeItem(at: batchDir)
         }
         return ShareStagingResult(
             names: acceptedNames,
             skipped: skippedRecords.count,
             totalBytes: totalBytes,
-            manifestURL: manifestURL
+            manifestURL: manifestURL,
+            batchID: entries.isEmpty || manifestURL == nil ? nil : batchID
         )
     }
 
-    /// Stages shared plain text or URL text as a UTF-8 file inside `SharedInbox`.
+    /// Stages shared plain text or URL text as a UTF-8 file inside an isolated `SharedInbox` batch.
     public static func stageSharedText(
         _ text: String,
         filename: String = "shared-text.txt",

@@ -18,6 +18,7 @@ public final class ShareViewController: UIViewController {
     private var stagedNames: [String] = []
     private var skippedCount: Int = 0
     private var isLoading: Bool = true
+    private var currentBatchID: String?
     private let copy = ShareExtensionCopy()
 
     public override func viewDidLoad() {
@@ -98,12 +99,24 @@ public final class ShareViewController: UIViewController {
 
             for provider in providers {
                 if Task.isCancelled { return }
-                if let fileURL = await Self.copyFileAttachment(from: provider, into: scratchDir) {
+                // Match concrete file/media types first, then .plainText/.url before generic .data/.item
+                // so text and URL shares are never captured as opaque binary files.
+                if let fileURL = await Self.copyFileAttachment(
+                    from: provider,
+                    into: scratchDir,
+                    candidateTypes: [.fileURL, .image, .movie, .pdf]
+                ) {
                     collectedURLs.append(fileURL)
                 } else if collectedText == nil,
                           let sharedText = await Self.extractTextAttachment(from: provider)
                 {
                     collectedText = sharedText
+                } else if let fallbackURL = await Self.copyFileAttachment(
+                    from: provider,
+                    into: scratchDir,
+                    candidateTypes: [.data, .item]
+                ) {
+                    collectedURLs.append(fallbackURL)
                 } else {
                     failedLoads += 1
                 }
@@ -124,6 +137,7 @@ public final class ShareViewController: UIViewController {
                 staged = ShareStagingResult(names: [], skipped: failedLoads, totalBytes: 0, manifestURL: nil)
             }
 
+            self.currentBatchID = staged.batchID
             self.stagedNames = staged.names
             self.skippedCount = staged.skipped + failedLoads
             self.isLoading = false
@@ -141,7 +155,11 @@ public final class ShareViewController: UIViewController {
     private func cancelShare() {
         stagingTask?.cancel()
         if let containerRoot = appGroupContainerRoot() {
-            ShareExtensionManifestStaging.cleanupInbox(containerRoot: containerRoot)
+            ShareExtensionManifestStaging.cleanupBatch(
+                batchID: currentBatchID,
+                containerRoot: containerRoot
+            )
+            currentBatchID = nil
         }
         let error = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
         extensionContext?.cancelRequest(withError: error)
@@ -149,9 +167,9 @@ public final class ShareViewController: UIViewController {
 
     private static func copyFileAttachment(
         from provider: NSItemProvider,
-        into scratchDir: URL
+        into scratchDir: URL,
+        candidateTypes: [UTType]
     ) async -> URL? {
-        let candidateTypes: [UTType] = [.fileURL, .image, .movie, .pdf, .data, .item]
         guard let matchedType = candidateTypes.first(where: {
             provider.hasItemConformingToTypeIdentifier($0.identifier)
         }) else {
@@ -164,14 +182,26 @@ public final class ShareViewController: UIViewController {
                     continuation.resume(returning: nil)
                     return
                 }
+                let fm = FileManager.default
+                // Reject symlinks and non-regular files.
+                guard let attrs = try? fm.attributesOfItem(atPath: sourceURL.path),
+                      (attrs[.type] as? FileAttributeType) == .typeRegular
+                else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let rawName = sourceURL.lastPathComponent
+                let filename = ShareExtensionManifestStaging.isSafeSingleFilename(rawName)
+                    ? rawName.precomposedStringWithCanonicalMapping
+                    : "shared.bin"
                 let slot = scratchDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                let filename = sourceURL.lastPathComponent.isEmpty ? "shared.bin" : sourceURL.lastPathComponent
                 let destURL = slot.appendingPathComponent(filename)
                 do {
-                    try FileManager.default.createDirectory(at: slot, withIntermediateDirectories: true)
-                    try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                    try fm.createDirectory(at: slot, withIntermediateDirectories: true)
+                    try fm.copyItem(at: sourceURL, to: destURL)
                     continuation.resume(returning: destURL)
                 } catch {
+                    try? fm.removeItem(at: slot)
                     continuation.resume(returning: nil)
                 }
             }

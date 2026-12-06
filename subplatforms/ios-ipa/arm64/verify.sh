@@ -29,11 +29,19 @@ ART_FILE="$ART_DIR/TotalDrop-iOS-0.3.0-beta.6-arm64.ipa"
 [ -f "$ART_DIR/SHA256SUMS" ] || { echo "missing $ART_DIR/SHA256SUMS" >&2; exit 1; }
 python3 - "$ART_FILE" <<'PY'
 import sys, zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
 p = Path(sys.argv[1])
 if p.read_bytes()[:4] != b"PK\x03\x04":
     raise SystemExit(f"error: {p.name} is not a ZIP IPA archive")
 with zipfile.ZipFile(p, "r") as zf:
+    names = zf.namelist()
+    if not names:
+        raise SystemExit(f"error: {p.name} contains no ZIP entries")
+    for name in names:
+        pp = PurePosixPath(name)
+        if pp.is_absolute() or ".." in pp.parts:
+            raise SystemExit(f"error: unsafe ZIP entry path {name!r}")
     bad = zf.testzip()
     if bad is not None:
         raise SystemExit(f"error: corrupt ZIP entry {bad}")

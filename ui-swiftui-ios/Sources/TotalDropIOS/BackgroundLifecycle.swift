@@ -27,8 +27,14 @@ private final class UncheckedBGTaskBox: @unchecked Sendable {
 @MainActor
 public final class BackgroundTransferLifecycle {
     public static let taskIdentifier = "app.totaldrop.ios.transfer"
+    public static let checkpointDirectoryName = "Checkpoints"
     public static let checkpointFileName = "checkpoint.json"
+    private static let maxCheckpointBytes: UInt64 = 4 * 1024 * 1024
     private static var registeredIdentifiers: Set<String> = []
+    private static var currentHandler: (@MainActor () -> Void)?
+    #if os(iOS)
+    private static var activeTask: UncheckedBGTaskBox?
+    #endif
 
     private var activeStopCallback: (@MainActor () -> Void)?
     public private(set) var isTransferActive: Bool = false
@@ -46,6 +52,9 @@ public final class BackgroundTransferLifecycle {
 
     public func register(onSystemExpiration: @escaping @MainActor () -> Void) {
         self.activeStopCallback = onSystemExpiration
+        Self.currentHandler = { [weak self] in
+            self?.invokeSystemExpiration()
+        }
         #if os(iOS)
         guard !Self.registeredIdentifiers.contains(Self.taskIdentifier) else {
             return
@@ -54,13 +63,15 @@ public final class BackgroundTransferLifecycle {
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.taskIdentifier,
             using: nil
-        ) { [weak self] task in
+        ) { task in
             let box = UncheckedBGTaskBox(task)
-            let owner = self
+            Task { @MainActor in
+                Self.activeTask = box
+            }
             box.task.expirationHandler = {
-                box.task.setTaskCompleted(success: false)
                 Task { @MainActor in
-                    owner?.invokeSystemExpiration()
+                    Self.currentHandler?()
+                    Self.finishActiveTask(success: false)
                 }
             }
         }
@@ -82,19 +93,36 @@ public final class BackgroundTransferLifecycle {
         _ = isSending
     }
 
-    /// Releases the screen wake-lock, ends any active short background task, and
-    /// cancels pending `BGTaskScheduler` requests.
+    /// Completes any retained `BGTask` with the given status once teardown or transfer ends.
+    public func finishActiveTask(success: Bool = true) {
+        Self.finishActiveTask(success: success)
+    }
+
+    private static func finishActiveTask(success: Bool) {
+        #if os(iOS)
+        if let box = activeTask {
+            activeTask = nil
+            box.task.setTaskCompleted(success: success)
+        }
+        #else
+        _ = success
+        #endif
+    }
+
+    /// Releases the screen wake-lock, ends any active short background task, completes
+    /// any retained `BGTask`, and cancels pending `BGTaskScheduler` requests.
     public func cancelPendingRequests() {
         isTransferActive = false
         setKeepScreenAwake(false)
         endShortBackgroundTask()
         #if os(iOS)
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
+        Self.finishActiveTask(success: true)
         #endif
     }
 
     /// Atomically persists a Rust-built `BackgroundTransferCheckpoint` JSON file
-    /// inside `containerRoot/SharedInbox/checkpoint.json`.
+    /// inside `containerRoot/Checkpoints/checkpoint.json` (strictly isolated from `SharedInbox`).
     @discardableResult
     public func persistCheckpoint(
         isSending: Bool,
@@ -119,9 +147,9 @@ public final class BackgroundTransferLifecycle {
         else {
             return nil
         }
-        let inbox = containerRoot.appendingPathComponent("SharedInbox", isDirectory: true)
-        try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
-        let dest = inbox.appendingPathComponent(Self.checkpointFileName)
+        let checkpointsDir = containerRoot.appendingPathComponent(Self.checkpointDirectoryName, isDirectory: true)
+        try? FileManager.default.createDirectory(at: checkpointsDir, withIntermediateDirectories: true)
+        let dest = checkpointsDir.appendingPathComponent(Self.checkpointFileName)
         do {
             try Data(json.utf8).write(to: dest, options: [.atomic])
             return dest
@@ -130,18 +158,33 @@ public final class BackgroundTransferLifecycle {
         }
     }
 
-    /// Loads, Rust-validates, and removes any persisted `checkpoint.json` from `containerRoot`.
+    /// Loads, Rust-validates, and removes any persisted `Checkpoints/checkpoint.json`
+    /// from `containerRoot`.
     public func consumePersistedCheckpoint(
         bridge: any MobileBridgeProtocol,
         containerRoot: URL
     ) -> RustMobileCheckpoint? {
+        let fm = FileManager.default
         let path = containerRoot
-            .appendingPathComponent("SharedInbox", isDirectory: true)
+            .appendingPathComponent(Self.checkpointDirectoryName, isDirectory: true)
             .appendingPathComponent(Self.checkpointFileName)
-        guard let rawJSON = try? String(contentsOf: path, encoding: .utf8) else {
+        guard let attrs = try? fm.attributesOfItem(atPath: path.path),
+              let fileType = attrs[.type] as? FileAttributeType
+        else {
             return nil
         }
-        try? FileManager.default.removeItem(at: path)
+        guard fileType == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              size <= Self.maxCheckpointBytes
+        else {
+            try? fm.removeItem(at: path)
+            return nil
+        }
+        guard let rawJSON = try? String(contentsOf: path, encoding: .utf8) else {
+            try? fm.removeItem(at: path)
+            return nil
+        }
+        try? fm.removeItem(at: path)
         guard let parsed = bridge.parseCheckpoint(checkpointJSON: rawJSON), parsed.ok else {
             return nil
         }

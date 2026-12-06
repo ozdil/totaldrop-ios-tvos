@@ -43,6 +43,8 @@ if dt[0] < 1980:
     dt = (1980, 1, 1, 0, 0, 0)
 
 files = sorted(p for p in stage_root.rglob("*") if p.is_file() and not p.is_symlink())
+if not files:
+    raise SystemExit("error: staging directory contains no regular files")
 with zipfile.ZipFile(out_ipa, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
     for fpath in files:
         rel = fpath.relative_to(stage_root).as_posix()

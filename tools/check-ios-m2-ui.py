@@ -9,7 +9,7 @@ Verifies:
     `ui-swiftui-ios/Sources/TotalDropIOS/*.swift` exists in `l10n/app/app_en.arb`.
   - Zero hardcoded user-facing English literals in `SendView.swift`,
     `ReceiveView.swift`, and `TotalDropIOSApp.swift` SwiftUI controls.
-  - Exact `docs/tasarim.md` §2 constants and Reduced Motion / RTL invariants in
+  - Exact `docs/design.md` §2 constants and Reduced Motion / RTL invariants in
     `KoseMark.swift`.
   - Required M2 safety/UX flows (`cancelTransferTitle`, `privacyModeConfirmTitle`,
     `PhotosPicker`, `QRCodeScannerSheet`, `QRImageDecoder`, `IOSSettingsStore`,
@@ -147,7 +147,7 @@ def check_kose_mark_invariants() -> None:
     )
     for token in required_tokens:
         if token not in text:
-            fail(f"KoseMark.swift missing required docs/tasarim.md invariant: {token!r}")
+            fail(f"KoseMark.swift missing required docs/design.md invariant: {token!r}")
 
 
 def check_m2_flows() -> None:

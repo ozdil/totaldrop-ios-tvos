@@ -206,7 +206,7 @@ struct MobileBridgeTests {
         #expect(model.selectedURLs.isEmpty)
 
         let sample = URL(fileURLWithPath: "/tmp/sample.txt")
-        model.addImportedURLs([sample, sample])
+        model.addSelectedURLs([sample, sample])
         #expect(model.selectedURLs == [sample])
         model.removeSelectedURL(sample)
         #expect(model.selectedURLs.isEmpty)
@@ -409,7 +409,7 @@ struct MobileBridgeTests {
         #expect(model.bannerMessage == model.l10n("receiveQrNotFound"))
     }
 
-    @Test("KoseMarkSpec matches docs/tasarim.md geometry and 3.2s quarter-turn cycle")
+    @Test("KoseMarkSpec matches docs/design.md geometry and 3.2s quarter-turn cycle")
     func koseMarkGeometryAndMotion() {
         #expect(KoseMarkSpec.canvasSize == 112.0)
         #expect(KoseMarkSpec.centerX == 55.0)
@@ -678,6 +678,68 @@ struct MobileBridgeTests {
         }
         #expect(model.selectedTab == .send)
         #expect(model.selectedURLs.first?.lastPathComponent == "shared-text.txt")
+    }
+
+    @Test("ShareExtension rejects Bidi/reserved names and symlinks, isolates batches from Checkpoints, and cleans rejected batches")
+    @MainActor
+    func shareExtensionHardeningAndCheckpointIsolation() throws {
+        let fm = FileManager.default
+        let groupDir = fm.temporaryDirectory
+            .appendingPathComponent("TotalDropShareHard-\(UUID().uuidString)", isDirectory: true)
+        let srcDir = fm.temporaryDirectory
+            .appendingPathComponent("TotalDropShareSrc-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: groupDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer {
+            try? fm.removeItem(at: groupDir)
+            try? fm.removeItem(at: srcDir)
+        }
+
+        // Bidi, forbidden chars, reserved names must match Rust validate_path
+        #expect(!ShareExtensionManifestStaging.isSafeSingleFilename("invoice\u{202E}fdp.exe"))
+        #expect(!ShareExtensionManifestStaging.isSafeSingleFilename("CON.txt"))
+        #expect(!ShareExtensionManifestStaging.isSafeSingleFilename("bad:name.txt"))
+        #expect(!ShareExtensionManifestStaging.isSafeSingleFilename("trailing."))
+        #expect(ShareExtensionManifestStaging.sanitizeUntrustedText("a\u{202E}b") == "a<U+202E>b")
+
+        // Persist a checkpoint in Checkpoints/ first and confirm ShareExtension cleanup never wipes it.
+        let model = IOSAppModel(
+            bridge: bridge,
+            preferredLanguages: ["en-US"],
+            numericLocale: "en_US",
+            registerBackgroundTasks: false,
+            appGroupContainerURL: groupDir
+        )
+        model.stopTransfer(expiredBySystem: true)
+        let checkpointPath = groupDir.appendingPathComponent("Checkpoints/checkpoint.json")
+        #expect(fm.fileExists(atPath: checkpointPath.path))
+
+        // Symlink source file must be skipped, and empty batch dir cleaned up.
+        let realFile = srcDir.appendingPathComponent("real.txt")
+        try Data("ok".utf8).write(to: realFile)
+        let linkFile = srcDir.appendingPathComponent("link.txt")
+        try fm.createSymbolicLink(at: linkFile, withDestinationURL: realFile)
+        let linkResult = ShareExtensionManifestStaging.stageFiles([linkFile], containerRoot: groupDir)
+        #expect(linkResult.names.isEmpty)
+        #expect(linkResult.skipped == 1)
+        #expect(linkResult.batchID == nil)
+        #expect(fm.fileExists(atPath: checkpointPath.path))
+
+        // Corrupt manifest referencing a batch dir inside SharedInbox cleans that batch dir and sets error banner.
+        let badBatch = groupDir.appendingPathComponent("SharedInbox/bad-batch/0", isDirectory: true)
+        try fm.createDirectory(at: badBatch, withIntermediateDirectories: true)
+        let badFile = badBatch.appendingPathComponent("secret.txt")
+        try Data("secret".utf8).write(to: badFile)
+        let badManifest = """
+        {"appGroup":"group.evil.other","rejectedBusy":false,"totalBytes":6,"entries":[{"stagedPath":"\(badFile.path)","safeName":"secret.txt","collisionKey":"secret.txt","byteSize":6,"chunks":1}],"skipped":[]}
+        """
+        let manifestURL = groupDir.appendingPathComponent("SharedInbox/manifest.json")
+        try Data(badManifest.utf8).write(to: manifestURL)
+        #expect(!model.ingestShareExtensionManifest())
+        #expect(!fm.fileExists(atPath: manifestURL.path))
+        #expect(!fm.fileExists(atPath: groupDir.appendingPathComponent("SharedInbox/bad-batch").path))
+        #expect(model.bannerMessage == model.l10n("errorOther"))
+        #expect(fm.fileExists(atPath: checkpointPath.path))
     }
 }
 

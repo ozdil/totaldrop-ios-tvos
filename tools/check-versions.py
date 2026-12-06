@@ -104,9 +104,14 @@ def main() -> int:
         fail("totaldrop_apple_mobile_ffi.h drifted between Rust FFI crate and ui-swiftui-tvos")
 
     # 3. Info.plist versions:
-    #    - iOS host app + ShareExtension enforce App Store Connect numeric
+    #    - iOS host app, ShareExtension, and tvOS host app enforce App Store Connect numeric
     #      CFBundleShortVersionString (ITMS-90060) + SemVer TotalDropDisplayVersion.
-    for plist_rel in ("target-ios-arm64/Info.plist", "target-ios-arm64/ShareExtension-Info.plist"):
+    #    - Host app plists (iOS and tvOS) declare ITSAppUsesNonExemptEncryption = true (EAR 742.15(b)).
+    for plist_rel in (
+        "target-ios-arm64/Info.plist",
+        "target-ios-arm64/ShareExtension-Info.plist",
+        "target-tvos-arm64/Info.plist",
+    ):
         plist_path = REPO_ROOT / plist_rel
         if not plist_path.is_file():
             fail(f"missing {plist_rel}")
@@ -129,30 +134,12 @@ def main() -> int:
                 f"{plist_rel}: CFBundleVersion {bundle_ver!r} must equal strictly numeric "
                 f"{EXPECTED_BUILD_NUMBER!r}"
             )
-        if plist_data.get("ITSAppUsesNonExemptEncryption") is not True:
-            fail(
-                f"{plist_rel}: ITSAppUsesNonExemptEncryption must be explicitly set to true "
-                "(EAR 742.15(b) custom Rust cryptography)"
-            )
-
-    #    - tvOS Info.plist stays aligned on CFBundleVersion while accepting either SemVer or numeric short version.
-    tvos_plist = REPO_ROOT / "target-tvos-arm64/Info.plist"
-    if not tvos_plist.is_file():
-        fail("missing target-tvos-arm64/Info.plist")
-    with tvos_plist.open("rb") as fh:
-        tvos_data = plistlib.load(fh)
-    tvos_short = str(tvos_data.get("CFBundleShortVersionString", ""))
-    tvos_bundle = str(tvos_data.get("CFBundleVersion", ""))
-    if tvos_short not in (EXPECTED_APP_VERSION, EXPECTED_APPLE_SHORT_VERSION):
-        fail(
-            f"target-tvos-arm64/Info.plist: CFBundleShortVersionString {tvos_short!r} "
-            f"not in ({EXPECTED_APP_VERSION!r}, {EXPECTED_APPLE_SHORT_VERSION!r})"
-        )
-    if tvos_bundle != EXPECTED_BUILD_NUMBER or not tvos_bundle.isdigit():
-        fail(
-            f"target-tvos-arm64/Info.plist: CFBundleVersion {tvos_bundle!r} must equal strictly numeric "
-            f"{EXPECTED_BUILD_NUMBER!r}"
-        )
+        if plist_rel != "target-ios-arm64/ShareExtension-Info.plist":
+            if plist_data.get("ITSAppUsesNonExemptEncryption") is not True:
+                fail(
+                    f"{plist_rel}: ITSAppUsesNonExemptEncryption must be explicitly set to true "
+                    "(EAR 742.15(b) custom Rust cryptography)"
+                )
 
     # 3b. XcodeGen iOS spec version alignment
     check_contains(
