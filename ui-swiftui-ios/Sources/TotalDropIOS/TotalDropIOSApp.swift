@@ -174,20 +174,24 @@ private final class SecurityScopeTracker: @unchecked Sendable {
 }
 
 /// Coordinates `BGContinuedProcessingTask` (iOS 26+) and `BGProcessingTask` fallback
-/// so active transfers started by the user continue across app switches and screen lock.
+/// across all open iPadOS windows so active transfers continue across app switches
+/// and screen lock without dropping Window 2+ expiration handlers.
 @MainActor
 public final class BackgroundTransferLifecycle {
     public static let taskIdentifier = "app.totaldrop.ios.transfer"
     private static var registeredIdentifiers: Set<String> = []
-    private static var currentHandler: (@MainActor () -> Void)?
+    private static var handlers: [UUID: @MainActor () -> Void] = [:]
     #if os(iOS)
     private static var activeTask: UncheckedBGTaskBox?
     #endif
 
     public init() {}
 
-    public func register(onSystemExpiration: @escaping @MainActor () -> Void) {
-        Self.currentHandler = onSystemExpiration
+    public func register(
+        windowID: UUID = UUID(),
+        onSystemExpiration: @escaping @MainActor () -> Void
+    ) {
+        Self.handlers[windowID] = onSystemExpiration
         #if os(iOS)
         guard !Self.registeredIdentifiers.contains(Self.taskIdentifier) else {
             return
@@ -203,12 +207,18 @@ public final class BackgroundTransferLifecycle {
             }
             box.task.expirationHandler = {
                 Task { @MainActor in
-                    Self.currentHandler?()
+                    for handler in Array(Self.handlers.values) {
+                        handler()
+                    }
                     Self.finishActiveTask(success: false)
                 }
             }
         }
         #endif
+    }
+
+    public func unregister(windowID: UUID) {
+        Self.handlers.removeValue(forKey: windowID)
     }
 
     public func submitContinuedTransferRequest(isSending: Bool) {
@@ -250,7 +260,7 @@ public final class BackgroundTransferLifecycle {
 public final class IOSAppModel {
     public static let appGroupID = "group.app.totaldrop.ios"
     public static let defaultRendezvousServer = "wss://rendezvous.totaldrop.app"
-    public static let defaultRelayServer = "wss://relay.totaldrop.app"
+    public static let defaultRelayServer = "wss://relay.totaldrop.app/v0/relay"
     public static let defaultStunServer = "stun.cloudflare.com:3478"
     /// Maximum inline text payload size matching `totaldrop_core::MAX_TEXT` (`1 << 20`, 1 MiB).
     public static let maxInlineTextBytes: Int = 1 << 20
@@ -277,6 +287,7 @@ public final class IOSAppModel {
     private let bridge: any MobileBridgeProtocol
     private let coordinator: ActiveTransferCoordinator
     private let bgLifecycle = BackgroundTransferLifecycle()
+    private let securityScopes = SecurityScopeTracker()
     private let preferredLanguages: [String]
     private let numericLocale: String?
     private var stagedTemporaryDirs: [URL: URL] = [:]
@@ -306,10 +317,22 @@ public final class IOSAppModel {
         self.layoutDirection = bundle.isRtl ? .rightToLeft : .leftToRight
 
         if registerBackgroundTasks {
-            bgLifecycle.register { [weak self] in
+            bgLifecycle.register(windowID: windowID) { [weak self] in
                 self?.stopTransfer(expiredBySystem: true)
             }
         }
+    }
+
+    /// Tears down any active transfer owned by this window, releases multi-window
+    /// coordinator ownership and `BGTask` callbacks, and cleans temporary files when
+    /// an iPadOS scene is dismissed or closed.
+    public func handleSceneDismissal() {
+        bgLifecycle.unregister(windowID: windowID)
+        if phase.isBusy || activeSessionHandle != 0 || coordinator.activeWindowID == windowID {
+            stopTransfer(expiredBySystem: false)
+        }
+        coordinator.release(windowID: windowID)
+        clearSelectedFiles()
     }
 
     public func l10n(_ key: String, fallback: String) -> String {
@@ -325,7 +348,7 @@ public final class IOSAppModel {
     }
 
     /// Isolates an English code, verification phrase, or untrusted filename with Unicode
-    /// FSI (`U+2068`) and PDI (`U+2069`) when embedded inside localized prose (`docs/tasarim.md`).
+    /// FSI (`U+2068`) and PDI (`U+2069`) when embedded inside localized prose (`docs/design.md`).
     nonisolated public static func isolateLTR(_ text: String) -> String {
         "\u{2068}\(text)\u{2069}"
     }
@@ -352,13 +375,16 @@ public final class IOSAppModel {
         !isAnyTransferBusy && !receiveCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Validates the rendezvous URL strictly through Rust `totaldrop_core::relay::check_url`.
     public var isRendezvousServerValid: Bool {
-        rendezvousServer.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("wss://")
+        bridge.validateServerURL(rendezvousServer)?.valid == true
     }
 
+    /// Validates the relay URL strictly through Rust `totaldrop_core::relay::check_url`
+    /// (or accepts an empty value to use the protocol default).
     public var isRelayServerValid: Bool {
         let trimmed = relayServer.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || trimmed.hasPrefix("wss://")
+        return trimmed.isEmpty || bridge.validateServerURL(trimmed)?.valid == true
     }
 
     public func resetDefaultServers() {
@@ -389,21 +415,15 @@ public final class IOSAppModel {
     }
 
     public func addImportedURLs(_ urls: [URL]) {
-        for url in urls {
-            guard !selectedURLs.contains(url) else { continue }
-            securityScopes.acquire(url)
-            selectedURLs.append(url)
-        }
+        _ = addSelectedFileURLs(urls, trackAsTemporary: false)
     }
 
     public func removeSelectedURL(_ url: URL) {
-        selectedURLs.removeAll { $0 == url }
-        securityScopes.release(url)
+        removeSelectedFile(url)
     }
 
     public func clearSelectedURLs() {
-        selectedURLs.removeAll()
-        securityScopes.releaseAll()
+        clearSelectedFiles()
     }
 
     /// Parses an incoming Universal Link (`https://totaldrop.app/r#<code>`) or `totaldrop://r/<code>`
@@ -495,11 +515,43 @@ public final class IOSAppModel {
         return raw
     }
 
+    private func dropStagingParentIfOwned(_ url: URL) -> URL? {
+        let stagingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TotalDropDropStaging", isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let parentDir = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        guard parentDir.path.hasPrefix(stagingRoot + "/") else {
+            return nil
+        }
+        return parentDir
+    }
+
+    private func cleanupRejectedStagedDrop(_ url: URL) {
+        guard let parentDir = dropStagingParentIfOwned(url) else { return }
+        let fm = FileManager.default
+        try? fm.removeItem(at: url)
+        let stillReferenced = stagedTemporaryDirs.values.contains(parentDir)
+        if !stillReferenced,
+           let remaining = try? fm.contentsOfDirectory(atPath: parentDir.path),
+           remaining.isEmpty
+        {
+            try? fm.removeItem(at: parentDir)
+        }
+    }
+
     /// Adds picked or iPadOS drag-and-drop file/folder URLs with NFC normalization,
-    /// path-component safety checks, and case-insensitive collision deduplication.
+    /// path-component safety checks, security-scoped access tracking, and case-insensitive
+    /// collision deduplication, cleaning any rejected temporary drop staging directories.
     @discardableResult
     public func addSelectedFileURLs(_ urls: [URL], trackAsTemporary: Bool = false) -> (added: Int, skipped: Int) {
         guard !isAnyTransferBusy else {
+            if trackAsTemporary {
+                for url in urls {
+                    cleanupRejectedStagedDrop(url)
+                }
+            }
             bannerMessage = l10n(
                 "shareBusy",
                 fallback: "A transfer is still running. Wait for it to finish or stop it, then share again."
@@ -525,20 +577,19 @@ public final class IOSAppModel {
                   normalized != "..",
                   !seenKeys.contains(key)
             else {
+                if trackAsTemporary {
+                    cleanupRejectedStagedDrop(url)
+                }
                 skipped += 1
                 continue
             }
             seenKeys.insert(key)
+            if !trackAsTemporary {
+                securityScopes.acquire(url)
+            }
             selectedURLs.append(url)
-            if trackAsTemporary {
-                let stagingRoot = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("TotalDropDropStaging", isDirectory: true)
-                    .standardizedFileURL
-                    .path
-                let parentDir = url.deletingLastPathComponent().standardizedFileURL
-                if parentDir.path.hasPrefix(stagingRoot + "/") {
-                    stagedTemporaryDirs[url] = parentDir
-                }
+            if trackAsTemporary, let parentDir = dropStagingParentIfOwned(url) {
+                stagedTemporaryDirs[url] = parentDir
             }
             added += 1
         }
@@ -566,6 +617,7 @@ public final class IOSAppModel {
 
     public func removeSelectedFile(_ url: URL) {
         selectedURLs.removeAll { $0 == url }
+        securityScopes.release(url)
         if let tempDir = stagedTemporaryDirs.removeValue(forKey: url) {
             try? FileManager.default.removeItem(at: url)
             let stillReferenced = stagedTemporaryDirs.values.contains(tempDir)
@@ -577,6 +629,7 @@ public final class IOSAppModel {
 
     public func clearSelectedFiles() {
         selectedURLs.removeAll()
+        securityScopes.releaseAll()
         for tempDir in Set(stagedTemporaryDirs.values) {
             try? FileManager.default.removeItem(at: tempDir)
         }
@@ -587,14 +640,6 @@ public final class IOSAppModel {
     @discardableResult
     public func handleDroppedItems(_ items: [DroppedTransferItem]) -> Bool {
         guard !items.isEmpty else { return false }
-        guard !isAnyTransferBusy else {
-            bannerMessage = l10n(
-                "shareBusy",
-                fallback: "A transfer is still running. Wait for it to finish or stop it, then share again."
-            )
-            return false
-        }
-
         var fileURLs: [URL] = []
         var textChunks: [String] = []
         for item in items {
@@ -606,6 +651,17 @@ public final class IOSAppModel {
                     textChunks.append(value)
                 }
             }
+        }
+
+        guard !isAnyTransferBusy else {
+            for url in fileURLs {
+                cleanupRejectedStagedDrop(url)
+            }
+            bannerMessage = l10n(
+                "shareBusy",
+                fallback: "A transfer is still running. Wait for it to finish or stop it, then share again."
+            )
+            return false
         }
 
         if !fileURLs.isEmpty {
@@ -1179,6 +1235,9 @@ struct IOSWindowSceneView: View {
                 if let url = activity.webpageURL {
                     model.handleUniversalLink(url)
                 }
+            }
+            .onDisappear {
+                model.handleSceneDismissal()
             }
     }
 }

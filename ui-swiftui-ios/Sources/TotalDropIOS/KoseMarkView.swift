@@ -4,7 +4,7 @@
 import Foundation
 import SwiftUI
 
-/// Visual state of the canonical TotalDrop Kose brand mark (`docs/tasarim.md`, ADR 0012).
+/// Visual state of the canonical TotalDrop Kose brand mark (`docs/design.md`, ADR 0012).
 public enum KoseMarkState: Equatable, Sendable {
     /// Resting mark with the square corner pointing top-right (`0` degrees).
     case resting
@@ -16,7 +16,7 @@ public enum KoseMarkState: Equatable, Sendable {
 
 /// Deterministic geometry and transfer-motion math for the canonical Kose mark.
 ///
-/// Mirrors `docs/tasarim.md` Section 2 (`M55 15H97V57A42 42 0 1 1 55 15Z`,
+/// Mirrors `docs/design.md` Section 2 (`M55 15H97V57A42 42 0 1 1 55 15Z`,
 /// `3.2 s` cycle = four `0.8 s` quarters of `0.6 s` cubic-bezier `(0.65, 0, 0.35, 1)`
 /// turn + `0.2 s` pause around the circle center `(55, 57)` in a `112x112` canvas).
 public enum KoseMarkMotion {
@@ -144,7 +144,7 @@ private struct KoseDoneCheckShape: Shape {
 }
 
 /// Renders the flat, unmirrored Kose mark in TotalDrop violet (`#6D4AE0` light, `#A68BFF` dark)
-/// with `reduceMotion`-aware quarter-turn transfer animation (`docs/tasarim.md`).
+/// with `reduceMotion`-aware quarter-turn transfer animation (`docs/design.md`).
 public struct KoseMarkView: View {
     public let state: KoseMarkState
     public let size: CGFloat
@@ -203,7 +203,7 @@ public struct KoseMarkView: View {
                 motionStartDate = Date()
             }
         }
-        // The Kose mark is never mirrored in RTL languages (`docs/tasarim.md`).
+        // The Kose mark is never mirrored in RTL languages (`docs/design.md`).
         .environment(\.layoutDirection, .leftToRight)
         .accessibilityHidden(true)
     }

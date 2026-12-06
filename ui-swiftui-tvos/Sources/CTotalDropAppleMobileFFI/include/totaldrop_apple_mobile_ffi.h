@@ -104,6 +104,13 @@ char *totaldrop_mobile_format_progress_json(
 );
 
 /**
+ * Validates and normalizes a rendezvous or relay server URL (`wss://` or
+ * loopback `ws://`).
+ * Caller must free the returned pointer with `totaldrop_mobile_string_free`.
+ */
+char *totaldrop_mobile_validate_server_url_json(const char *raw_url);
+
+/**
  * Starts an asynchronous file/folder send session on the background Tokio
  * runtime. Returns a non-zero monotonic handle, or `0` on invalid input.
  */
