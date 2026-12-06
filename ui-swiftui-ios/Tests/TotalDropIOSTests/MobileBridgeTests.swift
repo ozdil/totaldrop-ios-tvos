@@ -185,5 +185,28 @@ struct MobileBridgeTests {
         #expect(model.versionInfo?.appVersion == "0.3.0-beta.6")
         let badURL = URL(fileURLWithPath: "/tmp/invoice\u{202E}fdp.exe")
         #expect(model.displayFilename(for: badURL) == "invoice<U+202E>fdp.exe")
+        #expect(model.relayServer == "wss://relay.totaldrop.app/v0/relay")
+        #expect(model.currentTransferConfig.relay == "wss://relay.totaldrop.app/v0/relay")
+    }
+
+    @Test("Rejects non-totaldrop scheme for share-extension host and manages imported URLs")
+    @MainActor
+    func shareExtensionSchemeAndImportedURLs() throws {
+        let model = IOSAppModel(
+            bridge: bridge,
+            preferredLanguages: ["en"],
+            numericLocale: "en_US",
+            registerBackgroundTasks: false
+        )
+        let foreign = try #require(URL(string: "https://share-extension/payload"))
+        model.handleUniversalLink(foreign)
+        #expect(model.bannerMessage != nil)
+        #expect(model.selectedURLs.isEmpty)
+
+        let sample = URL(fileURLWithPath: "/tmp/sample.txt")
+        model.addImportedURLs([sample, sample])
+        #expect(model.selectedURLs == [sample])
+        model.removeSelectedURL(sample)
+        #expect(model.selectedURLs.isEmpty)
     }
 }

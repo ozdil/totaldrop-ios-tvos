@@ -53,7 +53,7 @@ public struct SendView: View {
             allowsMultipleSelection: true
         ) { result in
             if case .success(let urls) = result {
-                model.selectedURLs.append(contentsOf: urls)
+                model.addImportedURLs(urls)
             }
         }
     }
@@ -87,7 +87,7 @@ public struct SendView: View {
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
                         Button(role: .destructive) {
-                            model.selectedURLs.removeAll { $0 == url }
+                            model.removeSelectedURL(url)
                         } label: {
                             Label("Remove", systemImage: "trash")
                         }

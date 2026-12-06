@@ -222,7 +222,7 @@ public struct RustMobileTransferConfig: Codable, Equatable, Sendable {
 
     public init(
         server: String = "wss://rendezvous.totaldrop.app",
-        relay: String = "wss://relay.totaldrop.app",
+        relay: String = "wss://relay.totaldrop.app/v0/relay",
         stun: String = "stun.cloudflare.com:3478",
         privacyMode: Bool = false,
         strongerCode: Bool = false

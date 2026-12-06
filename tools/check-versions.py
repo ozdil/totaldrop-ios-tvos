@@ -28,11 +28,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 EXPECTED_APP_VERSION = "0.3.0-beta.6"
+EXPECTED_APPLE_SHORT_VERSION = "0.3.0"
 EXPECTED_BUILD_NUMBER = "6"
 EXPECTED_CORE_VERSION = "0.2.0-beta.5"
 EXPECTED_MACOS_RUNNER = "macos-15"
 EXPECTED_UPLOAD_ARTIFACT_PIN = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
-EXPECTED_ATTEST_PIN = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"
+NUMERIC_SHORT_VER_RE = re.compile(r"^\d+(\.\d+){0,2}$")
 
 
 def fail(msg: str) -> None:
@@ -101,7 +102,8 @@ def main() -> int:
     if tvos_hdr.read_bytes() != rust_hdr_bytes:
         fail("totaldrop_apple_mobile_ffi.h drifted between Rust FFI crate and ui-swiftui-tvos")
 
-    # 3. Info.plist versions (CFBundleShortVersionString vs strictly numeric CFBundleVersion)
+    # 3. Info.plist versions (strictly numeric CFBundleShortVersionString + SemVer TotalDropDisplayVersion
+    #    + strictly numeric CFBundleVersion + explicit ITSAppUsesNonExemptEncryption=true)
     for plist_rel in ("target-ios-arm64/Info.plist", "target-tvos-arm64/Info.plist"):
         plist_path = REPO_ROOT / plist_rel
         if not plist_path.is_file():
@@ -109,13 +111,24 @@ def main() -> int:
         with plist_path.open("rb") as fh:
             plist_data = plistlib.load(fh)
         short_ver = str(plist_data.get("CFBundleShortVersionString", ""))
+        display_ver = str(plist_data.get("TotalDropDisplayVersion", ""))
         bundle_ver = str(plist_data.get("CFBundleVersion", ""))
-        if short_ver != EXPECTED_APP_VERSION:
-            fail(f"{plist_rel}: CFBundleShortVersionString {short_ver!r} != {EXPECTED_APP_VERSION!r}")
+        if short_ver != EXPECTED_APPLE_SHORT_VERSION or not NUMERIC_SHORT_VER_RE.match(short_ver):
+            fail(
+                f"{plist_rel}: CFBundleShortVersionString {short_ver!r} must equal strictly numeric "
+                f"{EXPECTED_APPLE_SHORT_VERSION!r} for App Store Connect"
+            )
+        if display_ver != EXPECTED_APP_VERSION:
+            fail(f"{plist_rel}: TotalDropDisplayVersion {display_ver!r} != {EXPECTED_APP_VERSION!r}")
         if bundle_ver != EXPECTED_BUILD_NUMBER or not bundle_ver.isdigit():
             fail(
                 f"{plist_rel}: CFBundleVersion {bundle_ver!r} must equal strictly numeric "
                 f"{EXPECTED_BUILD_NUMBER!r}"
+            )
+        if plist_data.get("ITSAppUsesNonExemptEncryption") is not True:
+            fail(
+                f"{plist_rel}: ITSAppUsesNonExemptEncryption must be explicitly set to true "
+                "(EAR 742.15(b) custom Rust cryptography)"
             )
 
     # 4. Target build & XCFramework scripts reference totaldrop-apple-mobile-ffi
@@ -149,10 +162,15 @@ def main() -> int:
         check_contains(wf_rel, f"runs-on: {EXPECTED_MACOS_RUNNER}", f"pinned {EXPECTED_MACOS_RUNNER}")
         check_contains(wf_rel, EXPECTED_APP_VERSION, f"artifact version {EXPECTED_APP_VERSION}")
         check_contains(wf_rel, EXPECTED_UPLOAD_ARTIFACT_PIN, "Node 24 upload-artifact v7.0.2 pin")
-        check_contains(wf_rel, EXPECTED_ATTEST_PIN, "Node 24 attest-build-provenance v4.2.2 pin")
         wf_text = (REPO_ROOT / wf_rel).read_text(encoding="utf-8")
         if "macos-latest" in wf_text:
             fail(f"{wf_rel}: unpinned macos-latest violates ADR 0009")
+        for forbidden in ("id-token: write", "attestations: write", "actions/attest-build-provenance"):
+            if forbidden in wf_text:
+                fail(
+                    f"{wf_rel}: must not grant OIDC/attestation privileges ({forbidden}) "
+                    "on PR-triggered metadata-only staging jobs"
+                )
 
     # 6. Main CI workflow pinned to macos-15 (ADR 0009)
     ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
