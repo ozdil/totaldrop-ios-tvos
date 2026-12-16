@@ -242,7 +242,7 @@ public final class BackgroundTransferLifecycle {
 @Observable
 @MainActor
 public final class IOSAppModel {
-    public static let appGroupID = "group.app.totaldrop.ios"
+    public nonisolated static let appGroupID = "group.app.totaldrop.ios"
 
     public var selectedTab: IOSTab = .send
     public var selectedURLs: [URL] = []
