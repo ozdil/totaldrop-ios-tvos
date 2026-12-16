@@ -192,6 +192,10 @@ public final class BackgroundTransferLifecycle {
         }
     }
 
+    public func setSystemExpirationHandler(_ onSystemExpiration: @escaping @MainActor () -> Void) {
+        Self.currentHandler = onSystemExpiration
+    }
+
     public func register(onSystemExpiration: @escaping @MainActor () -> Void) {
         Self.currentHandler = onSystemExpiration
         #if os(iOS)
@@ -277,6 +281,9 @@ public final class IOSAppModel {
         self.versionInfo = bridge.versionInfo()
         self.layoutDirection = bundle.isRtl ? .rightToLeft : .leftToRight
 
+        bgLifecycle.setSystemExpirationHandler { [weak self] in
+            self?.stopTransfer(expiredBySystem: true)
+        }
         if registerBackgroundTasks {
             bgLifecycle.register { [weak self] in
                 self?.stopTransfer(expiredBySystem: true)
@@ -630,9 +637,9 @@ public final class IOSAppModel {
                 bannerMessage = l10n("errorBadCode", fallback: "That link does not hold a valid TotalDrop code.")
                 return
             }
+            bannerMessage = nil
             selectedTab = .receive
             receiveCodeInput = code
-            connectToSender()
         case "busy":
             bannerMessage = routed.message
                 ?? l10n("linkBusy", fallback: "Finish or stop what is on the screen, then open the link again.")
