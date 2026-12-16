@@ -210,6 +210,23 @@ struct MobileBridgeTests {
         #expect(model.selectedURLs.isEmpty)
     }
 
+    @Test("Universal Link fills receiveCodeInput without auto-connecting (T19)")
+    @MainActor
+    func universalLinkFillsCodeWithoutAutoConnecting() throws {
+        let model = IOSAppModel(
+            bridge: bridge,
+            preferredLanguages: ["en"],
+            numericLocale: "en_US",
+            registerBackgroundTasks: false
+        )
+        let link = try #require(URL(string: "https://totaldrop.app/r#7-harbor-rocket"))
+        model.handleUniversalLink(link)
+        #expect(model.selectedTab == .receive)
+        #expect(model.receiveCodeInput == "7-harbor-rocket")
+        #expect(model.phase == .idle)
+        #expect(model.bannerMessage == nil)
+    }
+
     @Test("Rejects non-totaldrop scheme for share-extension host")
     @MainActor
     func rejectsForeignShareExtensionScheme() throws {
