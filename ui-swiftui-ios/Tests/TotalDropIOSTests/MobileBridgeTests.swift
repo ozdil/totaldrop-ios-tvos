@@ -1152,7 +1152,10 @@ struct BackgroundTransferLifecycleTests {
     @Test("Stores BGTask synchronously so immediate expiration completes once with success=false")
     @MainActor
     func immediateExpirationCompletesOnceWithFalse() async {
-        let model = IOSAppModel()
+        let model = IOSAppModel(
+            registerBackgroundTasks: false,
+            notificationService: RecordingNotificationService()
+        )
         model.attachBackgroundExpirationHandler()
         let mockTask = MockBackgroundTask()
         var capturedExpiration: (@Sendable () -> Void)?
@@ -1179,7 +1182,10 @@ struct BackgroundTransferLifecycleTests {
     @Test("Normal finish completes BGTask once with success=true and ignores late expiration")
     @MainActor
     func normalFinishIgnoresLateExpiration() async {
-        let model = IOSAppModel()
+        let model = IOSAppModel(
+            registerBackgroundTasks: false,
+            notificationService: RecordingNotificationService()
+        )
         model.attachBackgroundExpirationHandler()
         let mockTask = MockBackgroundTask()
         var capturedExpiration: (@Sendable () -> Void)?
@@ -1349,7 +1355,11 @@ struct IOSAppModelStateMachineTests {
     @Test("Universal Link resets terminal .finished phase to .idle without auto-connecting")
     @MainActor
     func universalLinkResetsFinishedPhase() throws {
-        let model = IOSAppModel(bridge: MockSessionBridge(), registerBackgroundTasks: false)
+        let model = IOSAppModel(
+            bridge: MockSessionBridge(),
+            registerBackgroundTasks: false,
+            notificationService: RecordingNotificationService()
+        )
         model.phase = .finished(
             isSending: false,
             isText: false,
@@ -1373,7 +1383,11 @@ struct IOSAppModelStateMachineTests {
     @MainActor
     func sendEntersPreparingPhaseImmediately() {
         let mock = MockSessionBridge()
-        let model = IOSAppModel(bridge: mock, registerBackgroundTasks: false)
+        let model = IOSAppModel(
+            bridge: mock,
+            registerBackgroundTasks: false,
+            notificationService: RecordingNotificationService()
+        )
         model.selectedURLs = [URL(fileURLWithPath: "/tmp/file.bin")]
         model.startSend()
         #expect(model.phase == .preparing(isText: false))
@@ -1394,7 +1408,11 @@ struct IOSAppModelStateMachineTests {
     @MainActor
     func duplicateAcceptDoesNotAbortTransfer() async {
         let mock = MockSessionBridge()
-        let model = IOSAppModel(bridge: mock, registerBackgroundTasks: false)
+        let model = IOSAppModel(
+            bridge: mock,
+            registerBackgroundTasks: false,
+            notificationService: RecordingNotificationService()
+        )
         model.receiveCodeInput = "7-harbor-rocket"
         model.connectToSender()
         mock.enqueue(
@@ -1441,7 +1459,11 @@ struct IOSAppModelStateMachineTests {
     func doneChecksVerificationFailuresAndPreservesFullText() async {
         // 1. Total hash failure (filesOk == 0, filesFailed == 1) -> .failed
         let mockFail = MockSessionBridge()
-        let failModel = IOSAppModel(bridge: mockFail, registerBackgroundTasks: false)
+        let failModel = IOSAppModel(
+            bridge: mockFail,
+            registerBackgroundTasks: false,
+            notificationService: RecordingNotificationService()
+        )
         failModel.receiveCodeInput = "7-harbor-rocket"
         failModel.connectToSender()
         mockFail.enqueue(
@@ -1474,7 +1496,11 @@ struct IOSAppModelStateMachineTests {
 
         // 2. Shortened text preserves fullReceivedText and sets textShortened = true
         let mockText = MockSessionBridge()
-        let textModel = IOSAppModel(bridge: mockText, registerBackgroundTasks: false)
+        let textModel = IOSAppModel(
+            bridge: mockText,
+            registerBackgroundTasks: false,
+            notificationService: RecordingNotificationService()
+        )
         textModel.receiveCodeInput = "7-harbor-rocket"
         textModel.connectToSender()
         let fullText = String(repeating: "x", count: 20_001)
