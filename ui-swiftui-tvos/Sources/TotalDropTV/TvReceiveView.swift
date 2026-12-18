@@ -242,12 +242,16 @@ public struct TvReceiveView: View {
                 .foregroundStyle(.secondary)
             if !placedFiles.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(placedFiles.prefix(5), id: \.self) { file in
+                    ForEach(Array(placedFiles.prefix(5).enumerated()), id: \.offset) { _, file in
                         Text("• \(file)")
                             .font(.callout.monospaced())
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 860, alignment: .leading)
                     }
                 }
+                .frame(maxWidth: 860, alignment: .leading)
             }
             if textShortened {
                 Text("Preview shortened to 16,384 characters.")

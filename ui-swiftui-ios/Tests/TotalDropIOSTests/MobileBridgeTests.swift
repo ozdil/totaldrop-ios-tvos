@@ -391,14 +391,12 @@ struct BackgroundTransferLifecycleTests {
     @Test("Stores BGTask synchronously so immediate expiration completes once with success=false")
     @MainActor
     func immediateExpirationCompletesOnceWithFalse() async {
-        defer { BackgroundTransferLifecycle.activeTaskSlot.resetForTesting() }
-
         let model = IOSAppModel()
         model.attachBackgroundExpirationHandler()
         let mockTask = MockBackgroundTask()
         var capturedExpiration: (@Sendable () -> Void)?
 
-        BackgroundTransferLifecycle.handleTaskLaunch(mockTask) { onExpire in
+        model.bgLifecycle.handleTaskLaunch(mockTask) { onExpire in
             capturedExpiration = onExpire
         }
         #expect(capturedExpiration != nil)
@@ -420,18 +418,15 @@ struct BackgroundTransferLifecycleTests {
     @Test("Normal finish completes BGTask once with success=true and ignores late expiration")
     @MainActor
     func normalFinishIgnoresLateExpiration() async {
-        defer { BackgroundTransferLifecycle.activeTaskSlot.resetForTesting() }
-
         let model = IOSAppModel()
         model.attachBackgroundExpirationHandler()
-        let lifecycle = BackgroundTransferLifecycle()
         let mockTask = MockBackgroundTask()
         var capturedExpiration: (@Sendable () -> Void)?
 
-        BackgroundTransferLifecycle.handleTaskLaunch(mockTask) { onExpire in
+        model.bgLifecycle.handleTaskLaunch(mockTask) { onExpire in
             capturedExpiration = onExpire
         }
-        lifecycle.finishActiveTask(success: true)
+        model.bgLifecycle.finishActiveTask(success: true)
         capturedExpiration?()
         try? await Task.sleep(for: .milliseconds(15))
 
@@ -442,14 +437,12 @@ struct BackgroundTransferLifecycleTests {
     @Test("Launching a replacement task completes the superseded task with success=false")
     @MainActor
     func supersededTaskCompletesCleanly() {
-        defer { BackgroundTransferLifecycle.activeTaskSlot.resetForTesting() }
-
         let lifecycle = BackgroundTransferLifecycle()
         let firstTask = MockBackgroundTask()
         let secondTask = MockBackgroundTask()
 
-        BackgroundTransferLifecycle.handleTaskLaunch(firstTask) { _ in }
-        BackgroundTransferLifecycle.handleTaskLaunch(secondTask) { _ in }
+        lifecycle.handleTaskLaunch(firstTask) { _ in }
+        lifecycle.handleTaskLaunch(secondTask) { _ in }
         #expect(firstTask.recordedCompletions == [false])
         #expect(secondTask.recordedCompletions.isEmpty)
 

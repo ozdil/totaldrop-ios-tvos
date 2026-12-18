@@ -177,43 +177,46 @@ private final class SecurityScopeTracker: @unchecked Sendable {
 @MainActor
 public final class BackgroundTransferLifecycle {
     public static let taskIdentifier = "app.totaldrop.ios.transfer"
+    public static let shared = BackgroundTransferLifecycle()
     private static var registered = false
-    private static var currentHandler: (@MainActor () -> Void)?
-    nonisolated static let activeTaskSlot = ActiveBGTaskSlot()
+    private var currentHandler: (@MainActor () -> Void)?
+    nonisolated let activeTaskSlot = ActiveBGTaskSlot()
 
     public init() {}
 
-    nonisolated static func handleTaskLaunch(
+    nonisolated func handleTaskLaunch(
         _ task: any BackgroundTaskCompletable,
         installExpirationHandler: (@escaping @Sendable () -> Void) -> Void
     ) {
         // Store the task synchronously on the launch queue before installing the
         // expiration handler so immediate expiration never sees `nil`, and capture
         // only the `Sendable` UUID token across actor boundaries.
-        let token = Self.activeTaskSlot.store(task)
-        installExpirationHandler {
+        let token = activeTaskSlot.store(task)
+        installExpirationHandler { [weak self] in
+            guard let lifecycle = self else { return }
             Task { @MainActor in
-                guard Self.activeTaskSlot.isCurrent(token: token) else { return }
-                Self.currentHandler?()
-                Self.activeTaskSlot.complete(token: token, success: false)
+                guard lifecycle.activeTaskSlot.isCurrent(token: token) else { return }
+                lifecycle.currentHandler?()
+                lifecycle.activeTaskSlot.complete(token: token, success: false)
             }
         }
     }
 
     public func setSystemExpirationHandler(_ onSystemExpiration: @escaping @MainActor () -> Void) {
-        Self.currentHandler = onSystemExpiration
+        currentHandler = onSystemExpiration
     }
 
     public func register(onSystemExpiration: @escaping @MainActor () -> Void) {
-        Self.currentHandler = onSystemExpiration
+        currentHandler = onSystemExpiration
         #if os(iOS)
         guard !Self.registered else { return }
         Self.registered = true
+        let lifecycle = self
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.taskIdentifier,
             using: nil
         ) { task in
-            Self.handleTaskLaunch(task) { onExpire in
+            lifecycle.handleTaskLaunch(task) { onExpire in
                 task.expirationHandler = onExpire
             }
         }
@@ -231,18 +234,14 @@ public final class BackgroundTransferLifecycle {
     }
 
     public func finishActiveTask(success: Bool = true) {
-        Self.finishActiveTask(success: success)
-    }
-
-    private static func finishActiveTask(success: Bool) {
-        Self.activeTaskSlot.completeCurrent(success: success)
+        activeTaskSlot.completeCurrent(success: success)
     }
 
     public func cancelPendingRequests(taskSucceeded: Bool = true) {
         #if os(iOS)
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
         #endif
-        Self.finishActiveTask(success: taskSucceeded)
+        finishActiveTask(success: taskSucceeded)
     }
 }
 
@@ -268,7 +267,7 @@ public final class IOSAppModel {
     public var versionInfo: RustMobileVersionInfo?
 
     private let bridge: any MobileBridgeProtocol
-    private let bgLifecycle = BackgroundTransferLifecycle()
+    let bgLifecycle: BackgroundTransferLifecycle
     private let securityScopes = SecurityScopeTracker()
     private var activeSessionHandle: UInt64 = 0
     private var activeSessionIsSending: Bool = false
@@ -281,9 +280,12 @@ public final class IOSAppModel {
         bridge: any MobileBridgeProtocol = LiveRustMobileBridge(),
         preferredLanguages: [String] = Locale.preferredLanguages,
         numericLocale: String? = Locale.current.identifier,
-        registerBackgroundTasks: Bool = false
+        registerBackgroundTasks: Bool = false,
+        backgroundLifecycle: BackgroundTransferLifecycle? = nil
     ) {
         self.bridge = bridge
+        self.bgLifecycle = backgroundLifecycle
+            ?? (registerBackgroundTasks ? .shared : BackgroundTransferLifecycle())
         let langs = preferredLanguages.isEmpty ? ["en"] : preferredLanguages
         let bundle = bridge.loadUIBundle(preferredLanguages: langs, numericLocale: numericLocale)
         self.uiBundle = bundle
