@@ -18,6 +18,7 @@ public enum IOSTab: String, CaseIterable, Identifiable, Sendable {
 /// Transfer lifecycle state on iOS and iPadOS, driven live by `totaldrop-apple-mobile-ffi`.
 public enum IOSTransferPhase: Equatable, Sendable {
     case idle
+    case preparing(isText: Bool)
     case waitingForPeer(code: String, universalLink: String, spokenCode: String, shareMessage: String)
     case connecting(code: String)
     case incomingOffer(
@@ -30,14 +31,21 @@ public enum IOSTransferPhase: Equatable, Sendable {
         hasHiddenControls: Bool
     )
     case transferring(isSending: Bool, percent: Int, summaryText: String, words: [String])
-    case finished(message: String, receivedText: String?)
+    case finished(
+        message: String,
+        receivedText: String?,
+        fullReceivedText: String?,
+        textShortened: Bool,
+        filesFailed: Int,
+        placedFiles: [String]
+    )
     case failed(headline: String, cause: String?, technicalDetail: String)
 
     public var isBusy: Bool {
         switch self {
         case .idle, .finished, .failed:
             return false
-        case .waitingForPeer, .connecting, .incomingOffer, .transferring:
+        case .preparing, .waitingForPeer, .connecting, .incomingOffer, .transferring:
             return true
         }
     }
@@ -46,7 +54,7 @@ public enum IOSTransferPhase: Equatable, Sendable {
         switch self {
         case .idle, .finished, .failed:
             return "idle"
-        case .waitingForPeer:
+        case .preparing, .waitingForPeer:
             return "active_send"
         case .connecting:
             return "active_receive"
@@ -266,6 +274,7 @@ public final class IOSAppModel {
     private var activeSessionIsSending: Bool = false
     private var activeVerificationWords: [String] = []
     private var activeOfferIsText: Bool = false
+    private var offerDecisionSubmitted: Bool = false
     private var pollTask: Task<Void, Never>?
 
     public init(
@@ -638,6 +647,9 @@ public final class IOSAppModel {
                 return
             }
             bannerMessage = nil
+            if !phase.isBusy {
+                phase = .idle
+            }
             selectedTab = .receive
             receiveCodeInput = code
         case "busy":
@@ -695,21 +707,26 @@ public final class IOSAppModel {
         if let res = bridge.sanitizeFilename(raw), res.ok {
             return res.sanitized
         }
-        return raw
+        return Self.sanitizeUntrustedText(raw)
     }
 
     /// Reads and path-confinement validates staged files written to `group.app.totaldrop.ios`
-    /// by `ShareExtension` using `totaldrop_mobile_parse_share_manifest_json`.
+    /// by `ShareExtension` using `totaldrop_mobile_parse_share_manifest_json` plus per-entry
+    /// on-disk confinement verification under `SharedInbox`.
     public func ingestShareExtensionManifest() {
+        let fm = FileManager.default
+        guard let container = fm.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) else {
+            return
+        }
+        ingestShareExtensionManifest(in: container, fileManager: fm)
+    }
+
+    func ingestShareExtensionManifest(in container: URL, fileManager fm: FileManager = .default) {
         guard !phase.isBusy else {
             bannerMessage = l10n(
                 "shareBusy",
                 fallback: "A transfer is still running. Wait for it to finish or stop it, then share again."
             )
-            return
-        }
-        let fm = FileManager.default
-        guard let container = fm.containerURL(forSecurityApplicationGroupIdentifier: Self.appGroupID) else {
             return
         }
         let inbox = container.appendingPathComponent("SharedInbox", isDirectory: true)
@@ -748,8 +765,28 @@ public final class IOSAppModel {
             return
         }
         let entries = parsed.entries ?? []
+        if parsed.rejectedBusy == true && !entries.isEmpty {
+            bannerMessage = l10n("errorOther", fallback: "The shared items could not be verified and were ignored.")
+            return
+        }
+        var validatedURLs: [URL] = []
+        validatedURLs.reserveCapacity(entries.count)
+        for entry in entries {
+            guard let confinedURL = Self.validateConfinedStagedPath(
+                entry.stagedPath,
+                within: inbox,
+                fileManager: fm
+            ),
+                confinedURL.lastPathComponent != "manifest.json",
+                !confinedURL.lastPathComponent.hasPrefix(".manifest-consuming-")
+            else {
+                bannerMessage = l10n("errorOther", fallback: "The shared items could not be verified and were ignored.")
+                return
+            }
+            validatedURLs.append(confinedURL)
+        }
         clearSelectedURLs()
-        selectedURLs = entries.map { URL(fileURLWithPath: $0.stagedPath) }
+        selectedURLs = validatedURLs
         if let notice = parsed.notice, !notice.isEmpty {
             bannerMessage = notice
         }
@@ -774,6 +811,7 @@ public final class IOSAppModel {
             )
             return
         }
+        phase = .preparing(isText: false)
         beginSession(handle: handle, isSending: true)
         bgLifecycle.submitContinuedTransferRequest(isSending: true)
     }
@@ -795,6 +833,7 @@ public final class IOSAppModel {
             )
             return
         }
+        phase = .preparing(isText: true)
         beginSession(handle: handle, isSending: true)
         bgLifecycle.submitContinuedTransferRequest(isSending: true)
     }
@@ -823,7 +862,10 @@ public final class IOSAppModel {
     }
 
     public func acceptOffer(destination: URL? = nil) {
-        guard activeSessionHandle != 0 else { return }
+        guard activeSessionHandle != 0,
+              case .incomingOffer = phase,
+              !offerDecisionSubmitted
+        else { return }
         let destPath: String?
         if activeOfferIsText {
             destPath = nil
@@ -833,7 +875,17 @@ public final class IOSAppModel {
             destPath = dir.path
         }
         let status = bridge.acceptOffer(handle: activeSessionHandle, destDir: destPath)
-        if status != 0 {
+        if status == 0 {
+            offerDecisionSubmitted = true
+            phase = .transferring(
+                isSending: false,
+                percent: 0,
+                summaryText: "",
+                words: activeVerificationWords
+            )
+        } else if status == -5 {
+            bannerMessage = l10n("errorOther", fallback: "Selected destination folder is not writable.")
+        } else {
             phase = .failed(
                 headline: l10n("errorOther", fallback: "Could not accept the incoming transfer."),
                 cause: nil,
@@ -844,7 +896,9 @@ public final class IOSAppModel {
     }
 
     public func declineOffer() {
-        if activeSessionHandle != 0 {
+        guard !offerDecisionSubmitted else { return }
+        if activeSessionHandle != 0, case .incomingOffer = phase {
+            offerDecisionSubmitted = true
             _ = bridge.declineOffer(handle: activeSessionHandle)
         }
         bgLifecycle.cancelPendingRequests(taskSucceeded: true)
@@ -875,6 +929,7 @@ public final class IOSAppModel {
         activeSessionIsSending = isSending
         activeVerificationWords = []
         activeOfferIsText = false
+        offerDecisionSubmitted = false
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self, self.activeSessionHandle == handle else { return }
@@ -937,6 +992,7 @@ public final class IOSAppModel {
         ):
             activeVerificationWords = words
             activeOfferIsText = isText
+            offerDecisionSubmitted = false
             phase = .incomingOffer(
                 files: files,
                 totalBytes: totalBytes,
@@ -955,20 +1011,38 @@ public final class IOSAppModel {
             )
         case .done(
             let filesOk,
-            _,
+            let filesFailed,
             _,
             let formattedBytes,
             let isText,
             let savedTo,
-            _,
-            _,
+            let placed,
+            let receivedText,
             let sanitizedText,
-            _,
+            let textShortened,
             _
         ):
-            bgLifecycle.cancelPendingRequests()
+            let missingVerifiedText = isText && !activeSessionIsSending && (sanitizedText == nil || receivedText == nil)
+            if (filesFailed > 0 && filesOk == 0) || missingVerifiedText {
+                bgLifecycle.cancelPendingRequests(taskSucceeded: false)
+                phase = .failed(
+                    headline: l10n("errorVerifyFailed", fallback: "Verification failed — nothing was saved."),
+                    cause: "Integrity verification failed for \(filesFailed) item(s). Unverified data was discarded.",
+                    technicalDetail: "files_ok=\(filesOk), files_failed=\(filesFailed)"
+                )
+                teardownActiveSession()
+                return
+            }
+
+            bgLifecycle.cancelPendingRequests(taskSucceeded: filesFailed == 0)
             let summary: String
-            if isText {
+            if filesFailed > 0 {
+                if let savedTo, !savedTo.isEmpty {
+                    summary = "Partially completed: \(filesOk) file(s) verified, \(filesFailed) failed verification (\(formattedBytes)) in \(savedTo)."
+                } else {
+                    summary = "Partially completed: \(filesOk) file(s) verified, \(filesFailed) failed verification (\(formattedBytes))."
+                }
+            } else if isText {
                 summary = activeSessionIsSending
                     ? "Text sent and verified (\(formattedBytes))."
                     : "Text received and verified (\(formattedBytes))."
@@ -977,14 +1051,21 @@ public final class IOSAppModel {
             } else {
                 summary = "Sent \(filesOk) file(s) (\(formattedBytes)) and verified."
             }
-            phase = .finished(message: summary, receivedText: sanitizedText)
+            phase = .finished(
+                message: summary,
+                receivedText: sanitizedText,
+                fullReceivedText: receivedText,
+                textShortened: textShortened,
+                filesFailed: filesFailed,
+                placedFiles: placed
+            )
             teardownActiveSession()
         case .declined(_, let headline):
             bgLifecycle.cancelPendingRequests()
             phase = .failed(headline: headline, cause: nil, technicalDetail: "Offer declined by peer")
             teardownActiveSession()
         case .failed(let headline, let cause, let technicalDetail):
-            bgLifecycle.cancelPendingRequests()
+            bgLifecycle.cancelPendingRequests(taskSucceeded: false)
             phase = .failed(headline: headline, cause: cause, technicalDetail: technicalDetail)
             teardownActiveSession()
         }
@@ -993,6 +1074,7 @@ public final class IOSAppModel {
     private func teardownActiveSession() {
         pollTask?.cancel()
         pollTask = nil
+        offerDecisionSubmitted = false
         if activeSessionHandle != 0 {
             let handle = activeSessionHandle
             activeSessionHandle = 0

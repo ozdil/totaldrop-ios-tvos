@@ -828,7 +828,7 @@ pub unsafe extern "C" fn totaldrop_mobile_session_start_send_files(
         };
         let paths: Vec<PathBuf> = raw_paths
             .into_iter()
-            .filter(|p| !p.trim().is_empty())
+            .filter(|p| !p.is_empty())
             .map(PathBuf::from)
             .collect();
         if paths.is_empty() {
@@ -949,10 +949,7 @@ pub unsafe extern "C" fn totaldrop_mobile_session_accept_offer(
     guard_ffi_i32(|| {
         // SAFETY: Forwarded from this function's safety contract.
         let dir_opt = match unsafe { read_optional_c_str(dest_dir) } {
-            Ok(v) => v
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
+            Ok(v) => v.filter(|s| !s.is_empty()).map(PathBuf::from),
             Err(_) => return FFI_ERR_INVALID_UTF8,
         };
         sessions::accept_offer(handle, dir_opt)
@@ -1478,11 +1475,121 @@ mod tests {
             text_done.last().unwrap()["sanitized_text"],
             "iOS/tvOS note <U+202E>rtl"
         );
-        let _ = poll_events_until(text_send, Duration::from_secs(15), |ev| {
+        let text_send_done = poll_events_until(text_send, Duration::from_secs(15), |ev| {
             ev["event"] == "done" || ev["event"] == "failed"
         });
+        assert_eq!(text_send_done.last().unwrap()["event"], "done");
         assert_eq!(totaldrop_mobile_session_destroy(text_send), FFI_OK);
         assert_eq!(totaldrop_mobile_session_destroy(text_recv), FFI_OK);
+
+        // Regression test: destination with trailing space + invalid regular-file destination
+        // rejected BEFORE consuming offer so caller can retry with a valid directory.
+        let space_dst = temp_root.join("dst_trailing_space ");
+        let plain_dst = temp_root.join("dst_trailing_space");
+        let regular_file_dst = temp_root.join("not_a_dir.txt");
+        std::fs::create_dir_all(&space_dst).unwrap();
+        std::fs::create_dir_all(&plain_dst).unwrap();
+        std::fs::write(&regular_file_dst, b"block").unwrap();
+
+        let retry_send = unsafe {
+            totaldrop_mobile_session_start_send_files(
+                cstr(&paths_json).as_ptr(),
+                cstr(&cfg).as_ptr(),
+                cstr("en-US").as_ptr(),
+                cstr("en_US").as_ptr(),
+            )
+        };
+        assert_ne!(retry_send, 0);
+        let retry_ready = poll_events_until(retry_send, Duration::from_secs(10), |ev| {
+            ev["event"] == "code_ready"
+        });
+        let retry_code = retry_ready.last().unwrap()["display_code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let retry_recv = unsafe {
+            totaldrop_mobile_session_start_receive(
+                cstr(&retry_code).as_ptr(),
+                cstr(&cfg).as_ptr(),
+                cstr("en-US").as_ptr(),
+                cstr("en_US").as_ptr(),
+            )
+        };
+        assert_ne!(retry_recv, 0);
+        let retry_offer = poll_events_until(retry_recv, Duration::from_secs(15), |ev| {
+            ev["event"] == "offer_ready" || ev["event"] == "failed"
+        });
+        assert_eq!(retry_offer.last().unwrap()["event"], "offer_ready");
+
+        // Regular file destination must fail with FFI_ERR_INVALID_ARG without consuming offer.
+        assert_eq!(
+            unsafe {
+                totaldrop_mobile_session_accept_offer(
+                    retry_recv,
+                    cstr(&regular_file_dst.to_string_lossy()).as_ptr(),
+                )
+            },
+            FFI_ERR_INVALID_ARG
+        );
+        // Retrying on the same handle with trailing-space directory must succeed and write there
+        // (not to the trimmed sibling `plain_dst`).
+        assert_eq!(
+            unsafe {
+                totaldrop_mobile_session_accept_offer(
+                    retry_recv,
+                    cstr(&space_dst.to_string_lossy()).as_ptr(),
+                )
+            },
+            FFI_OK
+        );
+        let retry_recv_done = poll_events_until(retry_recv, Duration::from_secs(15), |ev| {
+            ev["event"] == "done" || ev["event"] == "failed"
+        });
+        assert_eq!(retry_recv_done.last().unwrap()["event"], "done");
+        assert!(space_dst.join("ios-sample.bin").is_file());
+        assert!(!plain_dst.join("ios-sample.bin").exists());
+        let retry_send_done = poll_events_until(retry_send, Duration::from_secs(15), |ev| {
+            ev["event"] == "done" || ev["event"] == "failed"
+        });
+        assert_eq!(retry_send_done.last().unwrap()["event"], "done");
+        assert_eq!(totaldrop_mobile_session_destroy(retry_send), FFI_OK);
+        assert_eq!(totaldrop_mobile_session_destroy(retry_recv), FFI_OK);
+
+        // Regression test: decline immediately followed by destroy still delivers decline to sender.
+        let dec_send = unsafe {
+            totaldrop_mobile_session_start_send_text(
+                cstr("decline check").as_ptr(),
+                cstr(&cfg).as_ptr(),
+                cstr("en-US").as_ptr(),
+                cstr("en_US").as_ptr(),
+            )
+        };
+        let dec_ready = poll_events_until(dec_send, Duration::from_secs(10), |ev| {
+            ev["event"] == "code_ready"
+        });
+        let dec_code = dec_ready.last().unwrap()["display_code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let dec_recv = unsafe {
+            totaldrop_mobile_session_start_receive(
+                cstr(&dec_code).as_ptr(),
+                cstr(&cfg).as_ptr(),
+                cstr("en-US").as_ptr(),
+                cstr("en_US").as_ptr(),
+            )
+        };
+        let dec_offer = poll_events_until(dec_recv, Duration::from_secs(15), |ev| {
+            ev["event"] == "offer_ready" || ev["event"] == "failed"
+        });
+        assert_eq!(dec_offer.last().unwrap()["event"], "offer_ready");
+        assert_eq!(totaldrop_mobile_session_decline_offer(dec_recv), FFI_OK);
+        assert_eq!(totaldrop_mobile_session_destroy(dec_recv), FFI_OK);
+        let dec_send_end = poll_events_until(dec_send, Duration::from_secs(10), |ev| {
+            ev["event"] == "failed" || ev["event"] == "declined" || ev["event"] == "done"
+        });
+        assert_ne!(dec_send_end.last().unwrap()["event"], "done");
+        assert_eq!(totaldrop_mobile_session_destroy(dec_send), FFI_OK);
 
         rv_task.abort();
         let _ = std::fs::remove_dir_all(&temp_root);

@@ -11,7 +11,7 @@ Validates:
     optional `tvos-arm64` / `tvos-arm64-simulator` when `--require-tvos` is set)
   - Exact byte parity of every slice's `Headers/totaldrop_apple_mobile_ffi.h`
     with `crates/totaldrop-apple-mobile-ffi/include/totaldrop_apple_mobile_ffi.h`
-  - Presence of `Headers/module.modulemap` declaring `TotalDropAppleMobileFFI`
+  - Presence of `Headers/module.modulemap` declaring `CTotalDropAppleMobileFFI`
   - Optional `--check-native` (macOS): `lipo -archs` per slice and `nm -gU`
     symbol verification for core `totaldrop_mobile_*` C ABI exports
   - `--self-test` mode runnable on Linux and macOS CI runners
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import plistlib
+import re
 import struct
 import subprocess
 import sys
@@ -200,16 +201,16 @@ def verify_xcframework(
             raise ValueError("AvailableLibraries entry missing LibraryIdentifier")
         by_id[lib_id] = entry
 
-    expected_slices: dict[str, set[str]] = {
-        "ios-arm64": {"arm64"},
-        "ios-arm64_x86_64-simulator": {"arm64", "x86_64"},
+    expected_slices: dict[str, tuple[set[str], str, str | None]] = {
+        "ios-arm64": ({"arm64"}, "ios", None),
+        "ios-arm64_x86_64-simulator": ({"arm64", "x86_64"}, "ios", "simulator"),
     }
     if require_tvos:
-        expected_slices["tvos-arm64"] = {"arm64"}
-        expected_slices["tvos-arm64-simulator"] = {"arm64"}
+        expected_slices["tvos-arm64"] = ({"arm64"}, "tvos", None)
+        expected_slices["tvos-arm64-simulator"] = ({"arm64"}, "tvos", "simulator")
 
     verified_slices: list[str] = []
-    for slice_id, expected_archs in expected_slices.items():
+    for slice_id, (expected_archs, expected_platform, expected_variant) in expected_slices.items():
         if slice_id not in by_id:
             raise ValueError(f"missing required XCFramework slice {slice_id!r}")
         entry = by_id[slice_id]
@@ -217,6 +218,16 @@ def verify_xcframework(
         if declared_archs != expected_archs:
             raise ValueError(
                 f"slice {slice_id}: SupportedArchitectures {sorted(declared_archs)} != {sorted(expected_archs)}"
+            )
+        declared_platform = entry.get("SupportedPlatform")
+        if declared_platform != expected_platform:
+            raise ValueError(
+                f"slice {slice_id}: SupportedPlatform {declared_platform!r} != {expected_platform!r}"
+            )
+        declared_variant = entry.get("SupportedPlatformVariant")
+        if declared_variant != expected_variant:
+            raise ValueError(
+                f"slice {slice_id}: SupportedPlatformVariant {declared_variant!r} != {expected_variant!r}"
             )
 
         lib_rel = entry.get("LibraryPath")
@@ -242,8 +253,21 @@ def verify_xcframework(
         if not modulemap_path.is_file():
             raise ValueError(f"slice {slice_id}: missing module.modulemap")
         mm_text = modulemap_path.read_text(encoding="utf-8")
-        if "totaldrop_apple_mobile_ffi.h" not in mm_text:
-            raise ValueError(f"slice {slice_id}: module.modulemap does not reference totaldrop_apple_mobile_ffi.h")
+        mm_uncommented = re.sub(r"/\*.*?\*/", "", mm_text, flags=re.S)
+        mm_uncommented = re.sub(r"//[^\n]*", "", mm_uncommented)
+        module_match = re.search(
+            r"\bmodule\s+CTotalDropAppleMobileFFI\s*\{([^}]*)\}",
+            mm_uncommented,
+            flags=re.S,
+        )
+        if not module_match or not re.search(
+            r'\bheader\s+"totaldrop_apple_mobile_ffi\.h"',
+            module_match.group(1),
+        ):
+            raise ValueError(
+                f"slice {slice_id}: module.modulemap must declare module CTotalDropAppleMobileFFI "
+                'with header "totaldrop_apple_mobile_ffi.h"'
+            )
 
         if check_native:
             lipo_out = subprocess.check_output(
@@ -386,14 +410,52 @@ def run_self_test() -> int:
             assert "drifted" in str(err)
         bad_hdr.write_bytes(orig_hdr)
 
-        # 4. Require tvOS when only iOS slices exist -> must fail.
+        # 4. Comment-only modulemap -> must fail.
+        mm_path = xf / "ios-arm64" / "Headers" / "module.modulemap"
+        orig_mm = mm_path.read_text(encoding="utf-8")
+        mm_path.write_text("// totaldrop_apple_mobile_ffi.h\n", encoding="utf-8")
+        try:
+            verify_xcframework(xf, require_tvos=False, check_native=False)
+            raise AssertionError("expected comment-only module.modulemap to fail")
+        except ValueError as err:
+            assert "CTotalDropAppleMobileFFI" in str(err)
+        mm_path.write_text(orig_mm, encoding="utf-8")
+
+        # 5. Wrong SupportedPlatform and missing SupportedPlatformVariant -> must fail.
+        plist_path = xf / "Info.plist"
+        orig_plist_bytes = plist_path.read_bytes()
+        with plist_path.open("rb") as fh:
+            bad_platform_plist = plistlib.load(fh)
+        bad_platform_plist["AvailableLibraries"][0]["SupportedPlatform"] = "tvos"
+        with plist_path.open("wb") as fh:
+            plistlib.dump(bad_platform_plist, fh)
+        try:
+            verify_xcframework(xf, require_tvos=False, check_native=False)
+            raise AssertionError("expected wrong SupportedPlatform to fail")
+        except ValueError as err:
+            assert "SupportedPlatform" in str(err)
+
+        plist_path.write_bytes(orig_plist_bytes)
+        with plist_path.open("rb") as fh:
+            bad_variant_plist = plistlib.load(fh)
+        del bad_variant_plist["AvailableLibraries"][1]["SupportedPlatformVariant"]
+        with plist_path.open("wb") as fh:
+            plistlib.dump(bad_variant_plist, fh)
+        try:
+            verify_xcframework(xf, require_tvos=False, check_native=False)
+            raise AssertionError("expected missing SupportedPlatformVariant to fail")
+        except ValueError as err:
+            assert "SupportedPlatformVariant" in str(err)
+        plist_path.write_bytes(orig_plist_bytes)
+
+        # 6. Require tvOS when only iOS slices exist -> must fail.
         try:
             verify_xcframework(xf, require_tvos=True, check_native=False)
             raise AssertionError("expected missing tvos slice to fail")
         except ValueError as err:
             assert "tvos-arm64" in str(err)
 
-    print("verify-xcframework.py --self-test OK (structural, header parity, tvOS gate, nm & __.SYMDEF parsers).")
+    print("verify-xcframework.py --self-test OK (structural, platform/variant, modulemap, header parity, tvOS gate, nm & __.SYMDEF parsers).")
     return 0
 
 

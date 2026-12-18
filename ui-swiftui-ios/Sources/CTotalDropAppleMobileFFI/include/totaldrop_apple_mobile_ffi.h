@@ -116,7 +116,9 @@ uint64_t totaldrop_mobile_session_start_send_files(
 
 /**
  * Starts an asynchronous inline text send session on the background Tokio
- * runtime. Returns a non-zero monotonic handle, or `0` on invalid input.
+ * runtime. Returns a non-zero monotonic handle, or `0` on invalid input or
+ * internal runtime initialization failure. Because `text` is a NUL-terminated
+ * C string, callers must reject embedded NUL bytes prior to calling.
  */
 uint64_t totaldrop_mobile_session_start_send_text(
     const char *text,
@@ -127,7 +129,12 @@ uint64_t totaldrop_mobile_session_start_send_text(
 
 /**
  * Starts an asynchronous receive session for `code_or_link`.
- * Returns a non-zero monotonic handle, or `0` on invalid input.
+ *
+ * Returns `0` synchronously only for a rejected start (NULL, empty/whitespace,
+ * or non-UTF-8 `code_or_link`, invalid `config_json`, or internal runtime
+ * initialization failure). A non-empty syntactically invalid code (for example
+ * `"not-a-code"`) returns a non-zero handle and publishes a localized `failed`
+ * NDJSON event asynchronously; callers must poll events to observe it.
  */
 uint64_t totaldrop_mobile_session_start_receive(
     const char *code_or_link,
