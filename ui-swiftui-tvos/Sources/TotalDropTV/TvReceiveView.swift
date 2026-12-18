@@ -46,8 +46,14 @@ public struct TvReceiveView: View {
                 )
             case .transferring(let percent, let summary, let words):
                 progressFocusCard(percent: percent, summary: summary, words: words)
-            case .completed(let summary, let receivedText):
-                completedFocusCard(summary: summary, receivedText: receivedText)
+            case .completed(let summary, let receivedText, let textShortened, let filesFailed, let placedFiles):
+                completedFocusCard(
+                    summary: summary,
+                    receivedText: receivedText,
+                    textShortened: textShortened,
+                    filesFailed: filesFailed,
+                    placedFiles: placedFiles
+                )
             case .failed(let headline, let detail):
                 failedFocusCard(headline: headline, detail: detail)
             default:
@@ -214,19 +220,49 @@ public struct TvReceiveView: View {
         }
     }
 
-    private func completedFocusCard(summary: String, receivedText: String?) -> some View {
+    private func completedFocusCard(
+        summary: String,
+        receivedText: String?,
+        textShortened: Bool,
+        filesFailed: Int,
+        placedFiles: [String]
+    ) -> some View {
         VStack(spacing: 24) {
-            Label("Received and verified", systemImage: "checkmark.seal.fill")
-                .font(.title2.weight(.bold))
-                .foregroundStyle(.green)
+            if filesFailed == 0 {
+                Label("Received and verified", systemImage: "checkmark.seal.fill")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.green)
+            } else {
+                Label("Completed with verification warnings", systemImage: "exclamationmark.triangle.fill")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.orange)
+            }
             Text(summary)
                 .font(.callout)
                 .foregroundStyle(.secondary)
+            if !placedFiles.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(placedFiles.prefix(5), id: \.self) { file in
+                        Text("• \(file)")
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if textShortened {
+                Text("Preview shortened to 16,384 characters.")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
             if let receivedText, !receivedText.isEmpty {
-                Text(receivedText)
-                    .font(.body.monospaced())
-                    .padding(20)
-                    .frame(maxWidth: 860, alignment: .leading)
+                ScrollView {
+                    Text(receivedText)
+                        .font(.body.monospaced())
+                        .padding(20)
+                        .frame(maxWidth: 860, alignment: .leading)
+                }
+                .frame(maxWidth: 860, maxHeight: 360)
+                .focusable()
             }
             Button {
                 model.codeInput = ""

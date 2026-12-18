@@ -164,12 +164,28 @@ struct MobileBridgeTests {
         #expect(progress.doneBytesText.contains(","))
     }
 
-    @Test("Rejects unknown session handles cleanly without panicking")
+    @Test("Rejects unknown session handles cleanly and surfaces pollEvents error envelope")
     func invalidSessionHandles() {
         #expect(bridge.stopSession(handle: 999_999) < 0)
         #expect(bridge.declineOffer(handle: 999_999) < 0)
         #expect(bridge.destroySession(handle: 999_999) < 0)
-        #expect(bridge.pollEvents(handle: 999_999).isEmpty)
+        let polled = bridge.pollEvents(handle: 999_999)
+        #expect(polled.count == 1)
+        if case .failed(_, _, let detail) = polled.first {
+            #expect(detail.contains("invalid_handle"))
+        } else {
+            Issue.record("Expected pollEvents on unknown handle to surface a .failed event, got \(polled)")
+        }
+    }
+
+    @Test("Rejects embedded NUL bytes before calling raw C ABI wrappers")
+    func rejectsEmbeddedNULBeforeCABI() {
+        let cfg = RustMobileTransferConfig()
+        #expect(bridge.startSendText(text: "A\u{0000}B", config: cfg, preferredLanguages: ["en"], numericLocale: "en_US") == 0)
+        #expect(bridge.startReceive(codeOrLink: "7-harbor\u{0000}-rocket", config: cfg, preferredLanguages: ["en"], numericLocale: "en_US") == 0)
+        #expect(bridge.sanitizeText("A\u{0000}B") == nil)
+        #expect(bridge.sanitizeFilename("file\u{0000}.txt") == nil)
+        #expect(bridge.acceptOffer(handle: 1, destDir: "/tmp/a\u{0000}b") == -5)
     }
 
     @Test("IOSAppModel loads live Rust RTL state and sanitizes untrusted names")
@@ -437,5 +453,281 @@ struct BackgroundTransferLifecycleTests {
 
         lifecycle.finishActiveTask(success: true)
         #expect(secondTask.recordedCompletions == [true])
+    }
+}
+
+private final class MockSessionBridge: MobileBridgeProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextHandle: UInt64 = 100
+    private var queuedEvents: [UInt64: [RustMobileSessionEvent]] = [:]
+    private var acceptCalls: Int = 0
+    private var destroyedHandles: [UInt64] = []
+    private let live = LiveRustMobileBridge()
+
+    func enqueue(_ event: RustMobileSessionEvent, for handle: UInt64) {
+        lock.lock()
+        queuedEvents[handle, default: []].append(event)
+        lock.unlock()
+    }
+
+    var totalAcceptCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return acceptCalls
+    }
+
+    var destroyed: [UInt64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return destroyedHandles
+    }
+
+    func versionInfo() -> RustMobileVersionInfo? { live.versionInfo() }
+    func loadUIBundle(preferredLanguages: [String], numericLocale: String?) -> RustMobileUIBundle {
+        live.loadUIBundle(preferredLanguages: preferredLanguages, numericLocale: numericLocale)
+    }
+    func handleURL(rawURL: String, activity: String, preferredLanguages: [String], numericLocale: String?) -> RustMobileHandleURLResult? {
+        live.handleURL(rawURL: rawURL, activity: activity, preferredLanguages: preferredLanguages, numericLocale: numericLocale)
+    }
+    func extractClipboardCode(_ rawText: String) -> RustMobileExtractedCode? { live.extractClipboardCode(rawText) }
+    func voiceoverCode(_ displayCode: String) -> RustMobileVoiceOverCode? { live.voiceoverCode(displayCode) }
+    func parseShareManifest(manifestJSON: String, appGroupRoot: String) -> RustMobileShareManifest? {
+        live.parseShareManifest(manifestJSON: manifestJSON, appGroupRoot: appGroupRoot)
+    }
+    func parseCheckpoint(checkpointJSON: String) -> RustMobileCheckpoint? { live.parseCheckpoint(checkpointJSON: checkpointJSON) }
+    func sanitizeFilename(_ rawName: String) -> RustMobileSanitizedFilename? { live.sanitizeFilename(rawName) }
+    func sanitizeText(_ rawText: String) -> RustMobileSanitizedText? { live.sanitizeText(rawText) }
+    func formatProgress(doneBytes: UInt64, totalBytes: UInt64, preferredLanguages: [String], numericLocale: String?) -> RustMobileFormattedProgress? {
+        live.formatProgress(doneBytes: doneBytes, totalBytes: totalBytes, preferredLanguages: preferredLanguages, numericLocale: numericLocale)
+    }
+
+    private func allocateHandle() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        let h = nextHandle
+        nextHandle += 1
+        return h
+    }
+
+    func startSendFiles(paths: [String], config: RustMobileTransferConfig, preferredLanguages: [String], numericLocale: String?) -> UInt64 {
+        allocateHandle()
+    }
+    func startSendText(text: String, config: RustMobileTransferConfig, preferredLanguages: [String], numericLocale: String?) -> UInt64 {
+        allocateHandle()
+    }
+    func startReceive(codeOrLink: String, config: RustMobileTransferConfig, preferredLanguages: [String], numericLocale: String?) -> UInt64 {
+        allocateHandle()
+    }
+    func acceptOffer(handle: UInt64, destDir: String?) -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        acceptCalls += 1
+        return acceptCalls == 1 ? 0 : -4
+    }
+    func declineOffer(handle: UInt64) -> Int32 { 0 }
+    func stopSession(handle: UInt64) -> Int32 { 0 }
+    func pollEvents(handle: UInt64) -> [RustMobileSessionEvent] {
+        lock.lock()
+        defer { lock.unlock() }
+        let out = queuedEvents[handle] ?? []
+        queuedEvents[handle] = []
+        return out
+    }
+    func destroySession(handle: UInt64) -> Int32 {
+        lock.lock()
+        destroyedHandles.append(handle)
+        lock.unlock()
+        return 0
+    }
+}
+
+@Suite("IOSAppModel State Machine Hardening")
+struct IOSAppModelStateMachineTests {
+    @Test("Universal Link resets terminal .finished phase to .idle without auto-connecting")
+    @MainActor
+    func universalLinkResetsFinishedPhase() throws {
+        let model = IOSAppModel(bridge: MockSessionBridge(), registerBackgroundTasks: false)
+        model.phase = .finished(
+            message: "Done",
+            receivedText: nil,
+            fullReceivedText: nil,
+            textShortened: false,
+            filesFailed: 0,
+            placedFiles: []
+        )
+        let link = try #require(URL(string: "https://totaldrop.app/r#7-harbor-rocket"))
+        model.handleUniversalLink(link)
+        #expect(model.phase == .idle)
+        #expect(model.selectedTab == .receive)
+        #expect(model.receiveCodeInput == "7-harbor-rocket")
+    }
+
+    @Test("startSend and startSendText enter busy .preparing phase immediately and reject duplicate starts")
+    @MainActor
+    func sendEntersPreparingPhaseImmediately() {
+        let mock = MockSessionBridge()
+        let model = IOSAppModel(bridge: mock, registerBackgroundTasks: false)
+        model.selectedURLs = [URL(fileURLWithPath: "/tmp/file.bin")]
+        model.startSend()
+        #expect(model.phase == .preparing(isText: false))
+        #expect(model.phase.isBusy)
+        // Duplicate start while preparing must be ignored without destroying first session.
+        model.startSend()
+        #expect(mock.destroyed.isEmpty)
+        model.stopTransfer()
+        #expect(model.phase == .idle)
+
+        model.startSendText("hello")
+        #expect(model.phase == .preparing(isText: true))
+        #expect(model.phase.isBusy)
+        model.stopTransfer()
+    }
+
+    @Test("Duplicate acceptOffer leaves .incomingOffer synchronously without destroying session")
+    @MainActor
+    func duplicateAcceptDoesNotAbortTransfer() async {
+        let mock = MockSessionBridge()
+        let model = IOSAppModel(bridge: mock, registerBackgroundTasks: false)
+        model.receiveCodeInput = "7-harbor-rocket"
+        model.connectToSender()
+        mock.enqueue(
+            .offerReady(
+                files: 1,
+                dirs: 0,
+                totalBytes: 12,
+                formattedSize: "12 B",
+                isText: true,
+                headline: "Incoming text",
+                summaryLine: "Text",
+                topLevelNames: [],
+                remainingNames: 0,
+                moreNamesLine: nil,
+                hasHiddenControls: false,
+                verificationWords: ["alpha", "bravo", "charlie", "delta"],
+                joinedWordsLtr: "alpha · bravo · charlie · delta"
+            ),
+            for: 100
+        )
+        for _ in 0..<40 {
+            if case .incomingOffer = model.phase { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .incomingOffer = model.phase else {
+            Issue.record("Expected .incomingOffer, got \(model.phase)")
+            return
+        }
+
+        model.acceptOffer()
+        guard case .transferring = model.phase else {
+            Issue.record("Expected synchronous transition to .transferring, got \(model.phase)")
+            return
+        }
+        // Second tap must be ignored by the model guard and must not call FFI or destroy session.
+        model.acceptOffer()
+        #expect(mock.totalAcceptCalls == 1)
+        #expect(mock.destroyed.isEmpty)
+        model.stopTransfer()
+    }
+
+    @Test("Done event checks filesFailed and preserves fullReceivedText + textShortened")
+    @MainActor
+    func doneChecksVerificationFailuresAndPreservesFullText() async {
+        // 1. Total hash failure (filesOk == 0, filesFailed == 1) -> .failed
+        let mockFail = MockSessionBridge()
+        let failModel = IOSAppModel(bridge: mockFail, registerBackgroundTasks: false)
+        failModel.receiveCodeInput = "7-harbor-rocket"
+        failModel.connectToSender()
+        mockFail.enqueue(
+            .done(
+                filesOk: 0,
+                filesFailed: 1,
+                bytes: 0,
+                formattedBytes: "0 B",
+                isText: true,
+                savedTo: nil,
+                placed: [],
+                receivedText: nil,
+                sanitizedText: nil,
+                textShortened: false,
+                textHadHiddenControls: false
+            ),
+            for: 100
+        )
+        for _ in 0..<40 {
+            if case .failed = failModel.phase { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .failed = failModel.phase else {
+            Issue.record("Expected .failed when filesFailed == 1 and filesOk == 0, got \(failModel.phase)")
+            return
+        }
+
+        // 2. Shortened text preserves fullReceivedText and sets textShortened = true
+        let mockText = MockSessionBridge()
+        let textModel = IOSAppModel(bridge: mockText, registerBackgroundTasks: false)
+        textModel.receiveCodeInput = "7-harbor-rocket"
+        textModel.connectToSender()
+        let fullText = String(repeating: "x", count: 20_001)
+        let preview = String(repeating: "x", count: 16_384)
+        mockText.enqueue(
+            .done(
+                filesOk: 1,
+                filesFailed: 0,
+                bytes: 20_001,
+                formattedBytes: "20 KB",
+                isText: true,
+                savedTo: nil,
+                placed: [],
+                receivedText: fullText,
+                sanitizedText: preview,
+                textShortened: true,
+                textHadHiddenControls: false
+            ),
+            for: 100
+        )
+        for _ in 0..<40 {
+            if case .finished = textModel.phase { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .finished(_, let shown, let full, let shortened, let failed, _) = textModel.phase else {
+            Issue.record("Expected .finished, got \(textModel.phase)")
+            return
+        }
+        #expect(shown == preview)
+        #expect(full == fullText)
+        #expect(shortened == true)
+        #expect(failed == 0)
+    }
+
+    @Test("Rejects Share Extension manifest referencing a missing staged file before assigning selectedURLs")
+    @MainActor
+    func rejectsMissingStagedFileOnDisk() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("td-missing-\(UUID().uuidString)", isDirectory: true)
+        let inbox = root.appendingPathComponent("SharedInbox/0", isDirectory: true)
+        try fm.createDirectory(at: inbox, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let missingPath = inbox.appendingPathComponent("gone.pdf").path
+        let manifest: [String: Any] = [
+            "appGroup": IOSAppModel.appGroupID,
+            "rejectedBusy": false,
+            "totalBytes": 128,
+            "entries": [[
+                "stagedPath": missingPath,
+                "safeName": "gone.pdf",
+                "collisionKey": "gone.pdf",
+                "byteSize": 128,
+                "chunks": 1,
+            ]],
+            "skipped": [],
+        ]
+        let manifestURL = root.appendingPathComponent("SharedInbox/manifest.json")
+        try JSONSerialization.data(withJSONObject: manifest).write(to: manifestURL)
+
+        let model = IOSAppModel(bridge: LiveRustMobileBridge(), registerBackgroundTasks: false)
+        model.ingestShareExtensionManifest(in: root, fileManager: fm)
+        #expect(model.selectedURLs.isEmpty)
+        #expect(model.bannerMessage != nil)
     }
 }

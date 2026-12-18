@@ -40,7 +40,13 @@ public enum TvSessionPhase: Equatable, Sendable {
         hasHiddenControls: Bool
     )
     case transferring(percent: Int, summary: String, words: [String])
-    case completed(summary: String, receivedText: String?)
+    case completed(
+        summary: String,
+        receivedText: String?,
+        textShortened: Bool,
+        filesFailed: Int,
+        placedFiles: [String]
+    )
     case failed(headline: String, detail: String)
 
     public var keepsScreenAwake: Bool {
@@ -81,8 +87,10 @@ public final class TvAppModel {
 
     private let bridge: any MobileBridgeProtocol
     private var activeSessionHandle: UInt64 = 0
+    private var activeSessionIsSending: Bool = false
     private var activeVerificationWords: [String] = []
     private var activeOfferIsText: Bool = false
+    private var offerDecisionSubmitted: Bool = false
     private var pollTask: Task<Void, Never>?
 
     public init(
@@ -116,7 +124,7 @@ public final class TvAppModel {
 
     public func startPairingSend() {
         let trimmed = sendNoteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !phase.keepsScreenAwake else { return }
         let langs = Locale.preferredLanguages.isEmpty ? ["en"] : Locale.preferredLanguages
         let handle = bridge.startSendText(
             text: trimmed,
@@ -132,12 +140,12 @@ public final class TvAppModel {
             return
         }
         phase = .connecting(code: "…")
-        beginSession(handle: handle)
+        beginSession(handle: handle, isSending: true)
     }
 
     public func connectWithCode() {
         let trimmed = codeInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !phase.keepsScreenAwake else { return }
         let langs = Locale.preferredLanguages.isEmpty ? ["en"] : Locale.preferredLanguages
         let handle = bridge.startReceive(
             codeOrLink: trimmed,
@@ -153,11 +161,14 @@ public final class TvAppModel {
             return
         }
         phase = .connecting(code: trimmed)
-        beginSession(handle: handle)
+        beginSession(handle: handle, isSending: false)
     }
 
     public func acceptOffer() {
-        guard activeSessionHandle != 0 else { return }
+        guard activeSessionHandle != 0,
+              case .offerReady = phase,
+              !offerDecisionSubmitted
+        else { return }
         let destPath: String?
         if activeOfferIsText {
             destPath = nil
@@ -167,7 +178,10 @@ public final class TvAppModel {
             destPath = dir.path
         }
         let status = bridge.acceptOffer(handle: activeSessionHandle, destDir: destPath)
-        if status != 0 {
+        if status == 0 {
+            offerDecisionSubmitted = true
+            phase = .transferring(percent: 0, summary: "", words: activeVerificationWords)
+        } else {
             phase = .failed(
                 headline: "Could not accept transfer on Apple TV.",
                 detail: "totaldrop_mobile_session_accept_offer returned \(status)"
@@ -177,7 +191,9 @@ public final class TvAppModel {
     }
 
     public func declineOffer() {
-        if activeSessionHandle != 0 {
+        guard !offerDecisionSubmitted else { return }
+        if activeSessionHandle != 0, case .offerReady = phase {
+            offerDecisionSubmitted = true
             _ = bridge.declineOffer(handle: activeSessionHandle)
         }
         teardownActiveSession()
@@ -192,11 +208,13 @@ public final class TvAppModel {
         phase = .idle
     }
 
-    private func beginSession(handle: UInt64) {
+    private func beginSession(handle: UInt64, isSending: Bool) {
         teardownActiveSession()
         activeSessionHandle = handle
+        activeSessionIsSending = isSending
         activeVerificationWords = []
         activeOfferIsText = false
+        offerDecisionSubmitted = false
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self, self.activeSessionHandle == handle else { return }
@@ -238,6 +256,7 @@ public final class TvAppModel {
         ):
             activeVerificationWords = words
             activeOfferIsText = isText
+            offerDecisionSubmitted = false
             phase = .offerReady(
                 files: files,
                 totalBytes: totalBytes,
@@ -253,16 +272,52 @@ public final class TvAppModel {
                 summary: fractionText,
                 words: activeVerificationWords
             )
-        case .done(let filesOk, _, _, let formattedBytes, let isText, let savedTo, _, _, let sanitizedText, _, _):
+        case .done(
+            let filesOk,
+            let filesFailed,
+            _,
+            let formattedBytes,
+            let isText,
+            let savedTo,
+            let placed,
+            _,
+            let sanitizedText,
+            let textShortened,
+            _
+        ):
+            let missingVerifiedText = isText && !activeSessionIsSending && sanitizedText == nil
+            if (filesFailed > 0 && filesOk == 0) || missingVerifiedText {
+                phase = .failed(
+                    headline: "Verification failed — nothing was saved.",
+                    detail: "files_ok=\(filesOk), files_failed=\(filesFailed)"
+                )
+                teardownActiveSession()
+                return
+            }
+
             let summary: String
-            if isText {
-                summary = "Verified text (\(formattedBytes))."
+            if filesFailed > 0 {
+                if let savedTo, !savedTo.isEmpty {
+                    summary = "Partially completed: \(filesOk) file(s) verified, \(filesFailed) failed verification (\(formattedBytes)) in \(savedTo)."
+                } else {
+                    summary = "Partially completed: \(filesOk) item(s) verified, \(filesFailed) failed verification (\(formattedBytes))."
+                }
+            } else if isText {
+                summary = activeSessionIsSending
+                    ? "Sent and verified text (\(formattedBytes))."
+                    : "Verified text (\(formattedBytes))."
             } else if let savedTo, !savedTo.isEmpty {
                 summary = "Verified \(filesOk) file(s) (\(formattedBytes)) in \(savedTo)."
             } else {
                 summary = "Sent and verified (\(formattedBytes))."
             }
-            phase = .completed(summary: summary, receivedText: sanitizedText)
+            phase = .completed(
+                summary: summary,
+                receivedText: sanitizedText,
+                textShortened: textShortened,
+                filesFailed: filesFailed,
+                placedFiles: placed
+            )
             teardownActiveSession()
         case .declined(_, let headline):
             phase = .failed(headline: headline, detail: "Offer declined by peer")
@@ -276,6 +331,7 @@ public final class TvAppModel {
     private func teardownActiveSession() {
         pollTask?.cancel()
         pollTask = nil
+        offerDecisionSubmitted = false
         if activeSessionHandle != 0 {
             let handle = activeSessionHandle
             activeSessionHandle = 0

@@ -46,8 +46,22 @@ public struct ReceiveView: View {
                     )
                 case .transferring(let isSending, let percent, let summary, let words) where !isSending:
                     receivingProgressSection(percent: percent, summary: summary, words: words)
-                case .finished(let message, let receivedText):
-                    finishedSection(message: message, receivedText: receivedText)
+                case .finished(
+                    let message,
+                    let receivedText,
+                    let fullReceivedText,
+                    let textShortened,
+                    let filesFailed,
+                    let placedFiles
+                ):
+                    finishedSection(
+                        message: message,
+                        receivedText: receivedText,
+                        fullReceivedText: fullReceivedText,
+                        textShortened: textShortened,
+                        filesFailed: filesFailed,
+                        placedFiles: placedFiles
+                    )
                 case .failed(let headline, let cause, let detail):
                     failedSection(headline: headline, cause: cause, detail: detail)
                 default:
@@ -222,13 +236,48 @@ public struct ReceiveView: View {
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func finishedSection(message: String, receivedText: String?) -> some View {
+    private func finishedSection(
+        message: String,
+        receivedText: String?,
+        fullReceivedText: String?,
+        textShortened: Bool,
+        filesFailed: Int,
+        placedFiles: [String]
+    ) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Received and verified", systemImage: "checkmark.seal.fill")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(.green)
+            if filesFailed == 0 {
+                Label("Received and verified", systemImage: "checkmark.seal.fill")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.green)
+            } else {
+                Label("Completed with verification warnings", systemImage: "exclamationmark.triangle.fill")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.orange)
+            }
             Text(message)
                 .fixedSize(horizontal: false, vertical: true)
+            if !placedFiles.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Saved files")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(placedFiles.prefix(10), id: \.self) { file in
+                        Text("• \(file)")
+                            .font(.caption.monospaced())
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            if textShortened {
+                let totalChars = fullReceivedText?.count ?? receivedText?.count ?? 0
+                Label(
+                    "Preview shortened to 16,384 characters (\(totalChars) characters received). Use Copy full text to copy everything.",
+                    systemImage: "doc.text.magnifyingglass"
+                )
+                .font(.footnote)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            }
             if let receivedText, !receivedText.isEmpty {
                 Text(receivedText)
                     .font(.body.monospaced())
@@ -236,6 +285,19 @@ public struct ReceiveView: View {
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+
+                #if canImport(UIKit)
+                Button {
+                    UIPasteboard.general.string = fullReceivedText ?? receivedText
+                } label: {
+                    Label(
+                        textShortened ? "Copy full text" : "Copy text",
+                        systemImage: "doc.on.doc"
+                    )
+                    .frame(maxWidth: .infinity, minHeight: minTapHeight)
+                }
+                .buttonStyle(.bordered)
+                #endif
             }
             Button {
                 model.receiveCodeInput = ""

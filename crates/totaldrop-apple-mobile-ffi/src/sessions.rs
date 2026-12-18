@@ -7,7 +7,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -29,16 +30,28 @@ const MAX_QUEUED_EVENTS: usize = 256;
 /// Maximum top-level names rendered inline on iOS/tvOS offer previews.
 const MAX_OFFER_PREVIEW_NAMES: usize = 10;
 
+/// Bounded grace period given to a session worker on `destroy` so pending
+/// Decline or Stop control frames can flush before the task is aborted.
+const DESTROY_GRACE_PERIOD: Duration = Duration::from_millis(300);
+
 /// Static 2-thread Tokio runtime driving all async QUIC, crypto, and disk I/O
 /// off SwiftUI `@MainActor` threads (ADR 0009).
-static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+static RUNTIME: LazyLock<Result<tokio::runtime::Runtime, String>> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .thread_name("totaldrop-ios")
         .build()
-        .unwrap_or_else(|_| std::process::abort())
+        .map_err(|err| err.to_string())
 });
+
+fn runtime() -> Option<&'static tokio::runtime::Runtime> {
+    RUNTIME.as_ref().ok()
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -169,10 +182,17 @@ struct PendingDecision {
     is_text: bool,
 }
 
+#[derive(Default)]
+struct DecisionState {
+    stopped: bool,
+    declined: bool,
+    pending: Option<PendingDecision>,
+}
+
 struct SessionEntry {
     stop: MobileStopToken,
     events: Mutex<VecDeque<MobileSessionEvent>>,
-    pending_decision: Mutex<Option<PendingDecision>>,
+    decision_state: Mutex<DecisionState>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -181,28 +201,27 @@ impl SessionEntry {
         Arc::new(Self {
             stop: MobileStopToken::new(),
             events: Mutex::new(VecDeque::new()),
-            pending_decision: Mutex::new(None),
+            decision_state: Mutex::new(DecisionState::default()),
             task: Mutex::new(None),
         })
     }
 
     fn push_event(&self, event: MobileSessionEvent) {
-        if let Ok(mut queue) = self.events.lock() {
-            if matches!(event, MobileSessionEvent::Progress { .. })
-                && matches!(queue.back(), Some(MobileSessionEvent::Progress { .. }))
-            {
-                let _ = queue.pop_back();
-            } else if queue.len() >= MAX_QUEUED_EVENTS {
-                let _ = queue.pop_front();
-            }
-            queue.push_back(event);
+        let mut queue = lock_unpoisoned(&self.events);
+        if matches!(event, MobileSessionEvent::Progress { .. })
+            && matches!(queue.back(), Some(MobileSessionEvent::Progress { .. }))
+        {
+            let _ = queue.pop_back();
+        } else if queue.len() >= MAX_QUEUED_EVENTS {
+            let _ = queue.pop_front();
         }
+        queue.push_back(event);
     }
 
     fn drain_ndjson(&self) -> String {
-        let drained: Vec<MobileSessionEvent> = match self.events.lock() {
-            Ok(mut queue) => queue.drain(..).collect(),
-            Err(_) => return String::new(),
+        let drained: Vec<MobileSessionEvent> = {
+            let mut queue = lock_unpoisoned(&self.events);
+            queue.drain(..).collect()
         };
         if drained.is_empty() {
             return String::new();
@@ -217,28 +236,40 @@ impl SessionEntry {
         out
     }
 
-    fn set_pending_decision(&self, tx: oneshot::Sender<OfferDecision>, is_text: bool) {
-        if let Ok(mut slot) = self.pending_decision.lock() {
-            *slot = Some(PendingDecision { tx, is_text });
+    /// Atomically installs a pending offer decision and publishes `OfferReady`
+    /// only if the session has not already been stopped.
+    fn publish_offer_decision(
+        &self,
+        tx: oneshot::Sender<OfferDecision>,
+        is_text: bool,
+        offer_event: MobileSessionEvent,
+    ) -> bool {
+        let mut state = lock_unpoisoned(&self.decision_state);
+        if state.stopped || self.stop.is_cancelled() {
+            return false;
         }
+        state.pending = Some(PendingDecision { tx, is_text });
+        self.push_event(offer_event);
+        true
     }
 
     fn clear_pending_decision(&self) {
-        if let Ok(mut slot) = self.pending_decision.lock() {
-            *slot = None;
-        }
+        let mut state = lock_unpoisoned(&self.decision_state);
+        state.pending = None;
     }
 
-    fn take_pending_decision(&self) -> Option<PendingDecision> {
-        self.pending_decision.lock().ok()?.take()
+    fn mark_stopped(&self) {
+        let mut state = lock_unpoisoned(&self.decision_state);
+        state.stopped = true;
+        state.pending = None;
+        self.stop.cancel();
     }
 }
 
 fn register_session(entry: Arc<SessionEntry>) -> u64 {
     let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut map) = SESSIONS.lock() {
-        map.insert(id, entry);
-    }
+    let mut map = lock_unpoisoned(&SESSIONS);
+    map.insert(id, entry);
     id
 }
 
@@ -246,7 +277,7 @@ fn lookup_session(handle: u64) -> Option<Arc<SessionEntry>> {
     if handle == 0 {
         return None;
     }
-    SESSIONS.lock().ok()?.get(&handle).cloned()
+    lock_unpoisoned(&SESSIONS).get(&handle).cloned()
 }
 
 fn join_words_ltr(words: &[String]) -> String {
@@ -293,13 +324,16 @@ pub(crate) fn start_send_files(
     l10n: AppleMobileL10n,
     strings: Strings,
 ) -> u64 {
+    let Some(rt) = runtime() else {
+        return 0;
+    };
     let entry = SessionEntry::new();
     let handle = register_session(Arc::clone(&entry));
     let ctx = Arc::new(SessionContext { l10n, strings });
     let task_entry = Arc::clone(&entry);
     let task_ctx = Arc::clone(&ctx);
 
-    let join = RUNTIME.spawn(async move {
+    let join = rt.spawn(async move {
         let prepared = match prepare_mobile_send(&config, paths, &task_entry.stop).await {
             Ok(p) => p,
             Err(err) => {
@@ -314,9 +348,7 @@ pub(crate) fn start_send_files(
         run_prepared_send(prepared, false, task_entry, task_ctx).await;
     });
 
-    if let Ok(mut slot) = entry.task.lock() {
-        *slot = Some(join);
-    }
+    *lock_unpoisoned(&entry.task) = Some(join);
     handle
 }
 
@@ -326,13 +358,16 @@ pub(crate) fn start_send_text(
     l10n: AppleMobileL10n,
     strings: Strings,
 ) -> u64 {
+    let Some(rt) = runtime() else {
+        return 0;
+    };
     let entry = SessionEntry::new();
     let handle = register_session(Arc::clone(&entry));
     let ctx = Arc::new(SessionContext { l10n, strings });
     let task_entry = Arc::clone(&entry);
     let task_ctx = Arc::clone(&ctx);
 
-    let join = RUNTIME.spawn(async move {
+    let join = rt.spawn(async move {
         if task_entry.stop.is_cancelled() {
             task_entry.push_event(MobileSessionEvent::from_core_error(
                 &CoreError::Stopped,
@@ -361,9 +396,7 @@ pub(crate) fn start_send_text(
         run_prepared_send(prepared, true, task_entry, task_ctx).await;
     });
 
-    if let Ok(mut slot) = entry.task.lock() {
-        *slot = Some(join);
-    }
+    *lock_unpoisoned(&entry.task) = Some(join);
     handle
 }
 
@@ -425,13 +458,16 @@ pub(crate) fn start_receive(
     l10n: AppleMobileL10n,
     strings: Strings,
 ) -> u64 {
+    let Some(rt) = runtime() else {
+        return 0;
+    };
     let entry = SessionEntry::new();
     let handle = register_session(Arc::clone(&entry));
     let ctx = Arc::new(SessionContext { l10n, strings });
     let task_entry = Arc::clone(&entry);
     let task_ctx = Arc::clone(&ctx);
 
-    let join = RUNTIME.spawn(async move {
+    let join = rt.spawn(async move {
         let offer = match connect_mobile_receive(&config, &code_or_link, &task_entry.stop).await {
             Ok(o) => o,
             Err(err) => {
@@ -499,9 +535,7 @@ pub(crate) fn start_receive(
         let total_size = summary.total_size;
 
         let (tx, rx) = oneshot::channel::<OfferDecision>();
-        task_entry.set_pending_decision(tx, is_text);
-
-        task_entry.push_event(MobileSessionEvent::OfferReady {
+        let offer_event = MobileSessionEvent::OfferReady {
             files: files_count,
             dirs: dirs_count,
             total_bytes: total_size,
@@ -515,7 +549,16 @@ pub(crate) fn start_receive(
             has_hidden_controls,
             verification_words: words,
             joined_words_ltr,
-        });
+        };
+        if !task_entry.publish_offer_decision(tx, is_text, offer_event) {
+            let err = offer.stop().await;
+            task_entry.push_event(MobileSessionEvent::from_core_error(
+                &err,
+                false,
+                &task_ctx.l10n,
+            ));
+            return;
+        }
 
         let decision = tokio::select! {
             biased;
@@ -635,9 +678,7 @@ pub(crate) fn start_receive(
         }
     });
 
-    if let Ok(mut slot) = entry.task.lock() {
-        *slot = Some(join);
-    }
+    *lock_unpoisoned(&entry.task) = Some(join);
     handle
 }
 
@@ -645,22 +686,32 @@ pub(crate) fn accept_offer(handle: u64, dest_dir: Option<PathBuf>) -> i32 {
     let Some(entry) = lookup_session(handle) else {
         return FFI_ERR_INVALID_HANDLE;
     };
-    let tx = {
-        let Ok(mut slot) = entry.pending_decision.lock() else {
+    let is_text = {
+        let state = lock_unpoisoned(&entry.decision_state);
+        if state.stopped || entry.stop.is_cancelled() {
             return FFI_ERR_INVALID_STATE;
-        };
-        let Some(pending) = slot.as_ref() else {
-            return FFI_ERR_INVALID_STATE;
-        };
-        if !pending.is_text {
-            let Some(ref dir) = dest_dir else {
-                return FFI_ERR_INVALID_ARG;
-            };
-            if dir.as_os_str().is_empty() {
-                return FFI_ERR_INVALID_ARG;
-            }
         }
-        match slot.take() {
+        match state.pending.as_ref() {
+            Some(pending) => pending.is_text,
+            None => return FFI_ERR_INVALID_STATE,
+        }
+    };
+    // Validate file destination outside the lock and BEFORE consuming the
+    // pending offer decision so the caller can retry with a valid directory.
+    if !is_text {
+        let Some(ref dir) = dest_dir else {
+            return FFI_ERR_INVALID_ARG;
+        };
+        if dir.as_os_str().is_empty() || check_destination(dir).is_err() {
+            return FFI_ERR_INVALID_ARG;
+        }
+    }
+    let tx = {
+        let mut state = lock_unpoisoned(&entry.decision_state);
+        if state.stopped || entry.stop.is_cancelled() {
+            return FFI_ERR_INVALID_STATE;
+        }
+        match state.pending.take() {
             Some(pending) => pending.tx,
             None => return FFI_ERR_INVALID_STATE,
         }
@@ -675,10 +726,18 @@ pub(crate) fn decline_offer(handle: u64) -> i32 {
     let Some(entry) = lookup_session(handle) else {
         return FFI_ERR_INVALID_HANDLE;
     };
-    let Some(pending) = entry.take_pending_decision() else {
-        return FFI_ERR_INVALID_STATE;
+    let tx = {
+        let mut state = lock_unpoisoned(&entry.decision_state);
+        if state.stopped || entry.stop.is_cancelled() {
+            return FFI_ERR_INVALID_STATE;
+        }
+        let Some(pending) = state.pending.take() else {
+            return FFI_ERR_INVALID_STATE;
+        };
+        state.declined = true;
+        pending.tx
     };
-    match pending.tx.send(OfferDecision::Decline) {
+    match tx.send(OfferDecision::Decline) {
         Ok(()) => FFI_OK,
         Err(_) => FFI_ERR_INVALID_STATE,
     }
@@ -688,8 +747,7 @@ pub(crate) fn stop_session(handle: u64) -> i32 {
     let Some(entry) = lookup_session(handle) else {
         return FFI_ERR_INVALID_HANDLE;
     };
-    entry.stop.cancel();
-    entry.clear_pending_decision();
+    entry.mark_stopped();
     FFI_OK
 }
 
@@ -702,16 +760,36 @@ pub(crate) fn destroy_session(handle: u64) -> i32 {
     if handle == 0 {
         return FFI_ERR_INVALID_HANDLE;
     }
-    let removed = SESSIONS.lock().ok().and_then(|mut map| map.remove(&handle));
+    let removed = lock_unpoisoned(&SESSIONS).remove(&handle);
     let Some(entry) = removed else {
         return FFI_ERR_INVALID_HANDLE;
     };
-    entry.stop.cancel();
-    entry.clear_pending_decision();
-    if let Ok(mut slot) = entry.task.lock()
-        && let Some(join) = slot.take()
-    {
-        join.abort();
+    let already_declined = {
+        let mut state = lock_unpoisoned(&entry.decision_state);
+        state.stopped = true;
+        state.pending = None;
+        state.declined
+    };
+    if !already_declined {
+        entry.stop.cancel();
+    }
+    let join = lock_unpoisoned(&entry.task).take();
+    if let Some(mut join) = join {
+        if let Some(rt) = runtime() {
+            let grace_entry = Arc::clone(&entry);
+            rt.spawn(async move {
+                if tokio::time::timeout(DESTROY_GRACE_PERIOD, &mut join)
+                    .await
+                    .is_err()
+                {
+                    grace_entry.stop.cancel();
+                    join.abort();
+                }
+            });
+        } else {
+            entry.stop.cancel();
+            join.abort();
+        }
     }
     FFI_OK
 }

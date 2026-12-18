@@ -51,11 +51,17 @@ public struct TvSendView: View {
                     .buttonStyle(.card)
                     .focused($focusedSlot, equals: .cancelAction)
                 }
-            case .completed(let summary, _):
+            case .completed(let summary, _, _, let filesFailed, _):
                 VStack(spacing: 24) {
-                    Label("Sent and verified", systemImage: "checkmark.seal.fill")
-                        .font(.title2.weight(.bold))
-                        .foregroundStyle(.green)
+                    if filesFailed == 0 {
+                        Label("Sent and verified", systemImage: "checkmark.seal.fill")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("Completed with verification warnings", systemImage: "exclamationmark.triangle.fill")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(.orange)
+                    }
                     Text(summary)
                         .font(.callout)
                         .foregroundStyle(.secondary)

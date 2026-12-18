@@ -553,6 +553,23 @@ public protocol MobileBridgeProtocol: Sendable {
     func destroySession(handle: UInt64) -> Int32
 }
 
+private struct RawFfiErrorEnvelope: Decodable {
+    struct Body: Decodable {
+        let kind: String
+        let l10nKey: String?
+        let message: String
+
+        enum CodingKeys: String, CodingKey {
+            case kind
+            case l10nKey = "l10n_key"
+            case message
+        }
+    }
+
+    let ok: Bool
+    let error: Body
+}
+
 /// Production Swift 6 bridge backed directly by `libtotaldrop_apple_mobile_ffi.a`.
 public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
     public init() {}
@@ -566,8 +583,9 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
         numericLocale: String?
     ) -> RustMobileUIBundle {
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
+        let safeNumeric = sanitizeOptionalCStringArg(numericLocale)
         let raw = withOptionalCString(langsJSON) { langsPtr in
-            withOptionalCString(numericLocale) { numPtr in
+            withOptionalCString(safeNumeric) { numPtr in
                 takeRustString(totaldrop_mobile_ui_bundle_json(langsPtr, numPtr))
             }
         }
@@ -583,6 +601,10 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> RustMobileHandleURLResult? {
+        guard !containsNUL(rawURL),
+              !containsNUL(activity),
+              !containsOptionalNUL(numericLocale)
+        else { return nil }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         let raw = rawURL.withCString { urlPtr in
             activity.withCString { actPtr in
@@ -599,6 +621,7 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
     }
 
     public func extractClipboardCode(_ rawText: String) -> RustMobileExtractedCode? {
+        guard !containsNUL(rawText) else { return nil }
         let raw = rawText.withCString { ptr in
             takeRustString(totaldrop_mobile_extract_clipboard_code_json(ptr))
         }
@@ -606,6 +629,7 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
     }
 
     public func voiceoverCode(_ displayCode: String) -> RustMobileVoiceOverCode? {
+        guard !containsNUL(displayCode) else { return nil }
         let raw = displayCode.withCString { ptr in
             takeRustString(totaldrop_mobile_voiceover_code_json(ptr))
         }
@@ -616,6 +640,7 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
         manifestJSON: String,
         appGroupRoot: String
     ) -> RustMobileShareManifest? {
+        guard !containsNUL(manifestJSON), !containsNUL(appGroupRoot) else { return nil }
         let raw = manifestJSON.withCString { jsonPtr in
             appGroupRoot.withCString { rootPtr in
                 takeRustString(totaldrop_mobile_parse_share_manifest_json(jsonPtr, rootPtr))
@@ -625,6 +650,7 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
     }
 
     public func parseCheckpoint(checkpointJSON: String) -> RustMobileCheckpoint? {
+        guard !containsNUL(checkpointJSON) else { return nil }
         let raw = checkpointJSON.withCString { jsonPtr in
             takeRustString(totaldrop_mobile_parse_checkpoint_json(jsonPtr))
         }
@@ -632,6 +658,7 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
     }
 
     public func sanitizeFilename(_ rawName: String) -> RustMobileSanitizedFilename? {
+        guard !containsNUL(rawName) else { return nil }
         let raw = rawName.withCString { ptr in
             takeRustString(totaldrop_mobile_sanitize_filename_json(ptr))
         }
@@ -639,6 +666,7 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
     }
 
     public func sanitizeText(_ rawText: String) -> RustMobileSanitizedText? {
+        guard !containsNUL(rawText) else { return nil }
         let raw = rawText.withCString { ptr in
             takeRustString(totaldrop_mobile_sanitize_text_json(ptr))
         }
@@ -651,6 +679,7 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> RustMobileFormattedProgress? {
+        guard !containsOptionalNUL(numericLocale) else { return nil }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         let raw = langsJSON.withCString { langsPtr in
             withOptionalCString(numericLocale) { numPtr in
@@ -668,11 +697,13 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> UInt64 {
-        guard let pathsJSON = encodeJSONString(paths) else { return 0 }
-        let cfgJSON = encodeJSONString(config)
+        guard !containsOptionalNUL(numericLocale),
+              let pathsJSON = encodeJSONString(paths),
+              let cfgJSON = encodeJSONString(config)
+        else { return 0 }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         return pathsJSON.withCString { pathsPtr in
-            withOptionalCString(cfgJSON) { cfgPtr in
+            cfgJSON.withCString { cfgPtr in
                 langsJSON.withCString { langsPtr in
                     withOptionalCString(numericLocale) { numPtr in
                         totaldrop_mobile_session_start_send_files(
@@ -693,10 +724,14 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> UInt64 {
-        let cfgJSON = encodeJSONString(config)
+        guard !text.isEmpty,
+              !containsNUL(text),
+              !containsOptionalNUL(numericLocale),
+              let cfgJSON = encodeJSONString(config)
+        else { return 0 }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         return text.withCString { textPtr in
-            withOptionalCString(cfgJSON) { cfgPtr in
+            cfgJSON.withCString { cfgPtr in
                 langsJSON.withCString { langsPtr in
                     withOptionalCString(numericLocale) { numPtr in
                         totaldrop_mobile_session_start_send_text(
@@ -717,10 +752,13 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
         preferredLanguages: [String],
         numericLocale: String?
     ) -> UInt64 {
-        let cfgJSON = encodeJSONString(config)
+        guard !containsNUL(codeOrLink),
+              !containsOptionalNUL(numericLocale),
+              let cfgJSON = encodeJSONString(config)
+        else { return 0 }
         let langsJSON = encodeJSONString(preferredLanguages) ?? "[\"en\"]"
         return codeOrLink.withCString { codePtr in
-            withOptionalCString(cfgJSON) { cfgPtr in
+            cfgJSON.withCString { cfgPtr in
                 langsJSON.withCString { langsPtr in
                     withOptionalCString(numericLocale) { numPtr in
                         totaldrop_mobile_session_start_receive(
@@ -736,7 +774,10 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
     }
 
     public func acceptOffer(handle: UInt64, destDir: String?) -> Int32 {
-        withOptionalCString(destDir) { dirPtr in
+        if let destDir, containsNUL(destDir) {
+            return -5
+        }
+        return withOptionalCString(destDir) { dirPtr in
             totaldrop_mobile_session_accept_offer(handle, dirPtr)
         }
     }
@@ -764,6 +805,16 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
                let ev = raw.toEvent()
             {
                 events.append(ev)
+            } else if let errEnv = try? decoder.decode(RawFfiErrorEnvelope.self, from: data),
+                      !errEnv.ok
+            {
+                events.append(
+                    .failed(
+                        headline: "Transfer session error.",
+                        cause: nil,
+                        technicalDetail: "\(errEnv.error.kind): \(errEnv.error.message)"
+                    )
+                )
             }
         }
         return events
@@ -771,6 +822,20 @@ public struct LiveRustMobileBridge: MobileBridgeProtocol, Sendable {
 
     public func destroySession(handle: UInt64) -> Int32 {
         totaldrop_mobile_session_destroy(handle)
+    }
+
+    private func containsNUL(_ value: String) -> Bool {
+        value.unicodeScalars.contains("\0")
+    }
+
+    private func containsOptionalNUL(_ value: String?) -> Bool {
+        guard let value else { return false }
+        return containsNUL(value)
+    }
+
+    private func sanitizeOptionalCStringArg(_ value: String?) -> String? {
+        guard let value, !containsNUL(value) else { return nil }
+        return value
     }
 
     private func takeRustString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {

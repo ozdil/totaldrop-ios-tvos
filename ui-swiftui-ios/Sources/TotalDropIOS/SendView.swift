@@ -27,6 +27,8 @@ public struct SendView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 switch model.phase {
+                case .preparing(let isText):
+                    preparingCard(isText: isText)
                 case .waitingForPeer(let code, let link, let spokenCode, let shareMessage):
                     waitingCodeCard(
                         code: code,
@@ -36,8 +38,8 @@ public struct SendView: View {
                     )
                 case .transferring(let isSending, let percent, let summary, let words) where isSending:
                     progressCard(percent: percent, summary: summary, words: words)
-                case .finished(let message, _):
-                    doneCard(message: message)
+                case .finished(let message, _, _, _, let filesFailed, _):
+                    doneCard(message: message, filesFailed: filesFailed)
                 case .failed(let headline, let cause, let detail):
                     errorCard(headline: headline, cause: cause, detail: detail)
                 default:
@@ -228,11 +230,36 @@ public struct SendView: View {
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func doneCard(message: String) -> some View {
+    private func preparingCard(isText: Bool) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Sent and verified", systemImage: "checkmark.seal.fill")
-                .font(.title3.weight(.semibold))
-                .foregroundStyle(.green)
+            ProgressView(isText ? "Preparing text…" : "Preparing files…")
+            Text("Calculating encrypted hashes and connecting to rendezvous.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button(role: .destructive) {
+                model.stopTransfer()
+            } label: {
+                Text("Cancel")
+                    .frame(maxWidth: .infinity, minHeight: minTapHeight)
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(18)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func doneCard(message: String, filesFailed: Int) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if filesFailed == 0 {
+                Label("Sent and verified", systemImage: "checkmark.seal.fill")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.green)
+            } else {
+                Label("Completed with verification warnings", systemImage: "exclamationmark.triangle.fill")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.orange)
+            }
             Text(message)
                 .fixedSize(horizontal: false, vertical: true)
             Button {
