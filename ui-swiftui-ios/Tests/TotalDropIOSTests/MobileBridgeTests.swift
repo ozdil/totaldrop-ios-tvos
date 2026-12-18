@@ -394,6 +394,7 @@ struct BackgroundTransferLifecycleTests {
         defer { BackgroundTransferLifecycle.activeTaskSlot.resetForTesting() }
 
         let model = IOSAppModel()
+        model.attachBackgroundExpirationHandler()
         let mockTask = MockBackgroundTask()
         var capturedExpiration: (@Sendable () -> Void)?
 
@@ -422,6 +423,7 @@ struct BackgroundTransferLifecycleTests {
         defer { BackgroundTransferLifecycle.activeTaskSlot.resetForTesting() }
 
         let model = IOSAppModel()
+        model.attachBackgroundExpirationHandler()
         let lifecycle = BackgroundTransferLifecycle()
         let mockTask = MockBackgroundTask()
         var capturedExpiration: (@Sendable () -> Void)?

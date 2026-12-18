@@ -290,13 +290,16 @@ public final class IOSAppModel {
         self.versionInfo = bridge.versionInfo()
         self.layoutDirection = bundle.isRtl ? .rightToLeft : .leftToRight
 
-        bgLifecycle.setSystemExpirationHandler { [weak self] in
-            self?.stopTransfer(expiredBySystem: true)
-        }
         if registerBackgroundTasks {
             bgLifecycle.register { [weak self] in
                 self?.stopTransfer(expiredBySystem: true)
             }
+        }
+    }
+
+    func attachBackgroundExpirationHandler() {
+        bgLifecycle.setSystemExpirationHandler { [weak self] in
+            self?.stopTransfer(expiredBySystem: true)
         }
     }
 
